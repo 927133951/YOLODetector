@@ -98,6 +98,24 @@ def _acquire_single_instance():
         return True                 # 守卫机制自身故障不拦截正常启动
 def main():
     _setup_frozen_logging()
+    # 进程级HIGH_PRIORITY_CLASS：线程优先级只是进程优先级类内的相对值，
+    # 默认NORMAL类下即使线程设HIGHEST，系统繁忙时段依然会被降权调度
+    # （延迟/帧率抖动的软件侧根源之一）。历史版本这里写的是
+    # kernel32.CurrentProcess()——不存在的API名，AttributeError被except
+    # 静默吞掉，提权从未生效（GetPriorityClass实测Normal实锤）
+    try:
+        _k32 = ctypes.windll.kernel32
+        # GetCurrentProcess返回64位伪句柄0xFFFF...FFFF：不声明restype会被
+        # 截成32位c_int，传回SetPriorityClass时高位补0=0x00000000FFFFFFFF
+        # 无效句柄→err=6静默失败（startup.log实测实锤）
+        _k32.GetCurrentProcess.restype = ctypes.c_void_p
+        _h = ctypes.c_void_p(_k32.GetCurrentProcess())   # 按64位指针传参，避免c_int溢出
+        if _k32.SetPriorityClass(_h, 0x00000080):  # HIGH_PRIORITY_CLASS
+            print("[调度] 进程优先级 HIGH_PRIORITY_CLASS 已设置")
+        else:
+            print(f"[调度] SetPriorityClass 失败 err={_k32.GetLastError()}")
+    except Exception as _e:
+        print(f"[调度] 进程提权异常 {_e}")
     # 单实例检查必须先于UAC提权：否则重复启动会先弹UAC再提示，多一道无意义授权
     if not _acquire_single_instance():
         ctypes.windll.user32.MessageBoxW(
@@ -119,12 +137,6 @@ def main():
     import gc
     gc.disable()
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    try:
-        # 高优先级：降低推理/控制线程被系统调度抢占造成的延迟抖动
-        ctypes.windll.kernel32.SetPriorityClass(
-            ctypes.windll.kernel32.CurrentProcess(), 0x00000080)  # HIGH_PRIORITY_CLASS
-    except Exception:
-        pass
     # 注：不设置 AppUserModelID——设置了AUMID却没有配套开始菜单快捷方式时，
     # 任务栏会回退显示 python.exe 图标；不设置则按窗口iconbitmap显示软件图标
     import tkinter as tk

@@ -389,13 +389,26 @@ class Engine:
     @staticmethod
     def _boost_current_thread(pin=0):
         """提升当前线程优先级；多核(≥8逻辑核)时绑定到高位逻辑核——
-        游戏通常占用低位核，错开调度竞争降低推理/控制延迟抖动"""
+        游戏通常占用低位核，错开调度竞争降低推理/控制延迟抖动。
+        再挂MMCSS 'Games' profile：Windows对游戏类线程的调度特赦
+        （CPU预算内不降权、节拍不被系统繁忙时段挤占）——系统繁忙时
+        拍频/延迟稳定性的关键，缺它GPU/CPU高负载下节拍照样抖"""
         try:
             k32 = ctypes.windll.kernel32
-            k32.SetThreadPriority(k32.GetCurrentThread(), 2)   # THREAD_PRIORITY_HIGHEST
+            # GetCurrentThread同样是64位伪句柄：restype不声明会被截成32位
+            # c_int→SetThreadPriority/SetThreadAffinityMask收到无效句柄
+            # （err=6）→线程优先级/绑核历史性静默失效
+            k32.GetCurrentThread.restype = ctypes.c_void_p
+            _th = ctypes.c_void_p(k32.GetCurrentThread())   # 按64位指针传参，避免c_int溢出
+            k32.SetThreadPriority(_th, 2)   # THREAD_PRIORITY_HIGHEST
+            try:
+                _idx = ctypes.c_ulong()
+                ctypes.windll.avrt.AvSetMmThreadCharacteristicsW("Games", ctypes.byref(_idx))
+            except Exception:
+                pass   # avrt缺失（老系统）不影响运行
             n = os.cpu_count() or 0
             if pin and n >= 8:
-                k32.SetThreadAffinityMask(k32.GetCurrentThread(), 1 << (n - 1 - pin))
+                k32.SetThreadAffinityMask(_th, 1 << (n - 1 - pin))
         except Exception:
             pass
     def _capture_worker(self):
