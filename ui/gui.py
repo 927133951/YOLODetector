@@ -142,6 +142,7 @@ class App:
         self.root.bind("<Configure>", self._on_root_resize)   # 拖角等比缩放内容
         self._sizing_edge = 0      # 最近一次WM_SIZING拖拽方向代号（见_install_sizing_hook）
         self._sizing_t = 0.0       # 该代号的时间戳（新鲜度窗口）
+        self._sizing_seen = False  # 钩子首次截获WM_SIZING的标记（日志自证用）
         self._wm_proc = self._install_sizing_hook()
         self._apply_root_guard()
         self._apply_root_taskbar_hide()   # 主窗口默认不进任务栏/Alt-Tab
@@ -941,12 +942,15 @@ class App:
             u32.GetParent.restype = ctypes.c_void_p
             hwnd = u32.GetParent(self.root.winfo_id())
             if not hwnd:
+                self._log("[界面] WM_SIZING钩子未装：取不到顶层窗口句柄")
                 return None
             # 64位要点：不显式声明argtypes/restype时ctypes默认按c_int传参，
-            # 截断句柄/函数指针 → 崩溃或CallWindowProc失效
+            # 截断句柄/函数指针 → 崩溃或CallWindowProc失效。
+            # 第三参数必须c_void_p：声明c_ssize_t时传FUNCTYPE实例=ArgumentError
+            # （实测踩坑：曾被except吞掉=钩子从未装上，拖哪里都不缩放）
             u32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
             u32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
-            u32.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+            u32.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
             u32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
             u32.CallWindowProcW.argtypes = [ctypes.c_ssize_t, ctypes.c_void_p,
                                             ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
@@ -955,6 +959,9 @@ class App:
 
             def proc(h, msg, wp, lp):
                 if msg == 0x0214:                 # WM_SIZING：wp=拖拽边/角代号
+                    if not self._sizing_seen:     # 首次截获记日志=钩子确实生效
+                        self._sizing_seen = True
+                        self._log(f"[界面] WM_SIZING钩子生效（拖拽方向{wp}）")
                     self._sizing_edge, self._sizing_t = wp, time.perf_counter()
                 elif msg == 0x0005 and wp == 2:   # WM_SIZE + SIZE_MAXIMIZED
                     self._sizing_edge, self._sizing_t = 8, time.perf_counter()
@@ -963,9 +970,13 @@ class App:
             WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_void_p,
                                          ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t)
             new = WNDPROC(proc)
-            u32.SetWindowLongPtrW(hwnd, -4, new)
+            prev = u32.SetWindowLongPtrW(hwnd, -4, ctypes.cast(new, ctypes.c_void_p))
+            if not prev:
+                self._log("[界面] WM_SIZING钩子未装：SetWindowLongPtrW返回0")
+                return None
             return new
-        except Exception:
+        except Exception as e:
+            self._log(f"[界面] WM_SIZING钩子未装：{e}")
             return None
     def _on_root_resize(self, e):
         """拖窗口四角等比缩放内容（宽度变化>7%防抖260ms重建UI）；
