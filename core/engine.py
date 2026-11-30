@@ -475,22 +475,25 @@ class Engine:
         t0 = time.perf_counter()
         new_frame = False
         if cap.gpu_mode:
-            # GPU直通零拷贝。有新帧→拷进管线纹理再推理；无新帧→对当前纹理
-            # 继续推理（与C++版一致：帧率=推理速率，不被屏幕刷新率锁死）。
-            # 重复帧画面未变，不参与跟随测量（见下），只维持检测循环全速运转。
+            # GPU直通零拷贝。有新帧→拷进管线纹理推理；无新帧→复用上次结果。
+            # 重复帧画面未变→检测结果必然相同，推理是纯浪费：GPU占用≈
+            # 游戏实际帧率×单帧耗时（而非推理速率×单帧耗时），降争抢降延迟。
+            # 跟随/瞬狙/触发只处理新帧（见下），拍频只保证画面更新后最多1拍被推理
             new_frame = cap.grab_gpu()
             if new_frame:
                 self.region = dict(cap.region)
+                try:
+                    dets, ms = self.detector.infer_gpu(self.pipeline)
+                    self._last_ms = ms
+                except Exception as e:
+                    self.log(f"[GPU] 管线故障：{e}——推理已停止")
+                    self._force_stop()
+                    return
             elif not getattr(self.pipeline, "tex", None):
                 time.sleep(0.002)
                 return
-            try:
-                # 重复帧纹理未变，blob内容不变——直接推理（detector每帧自行stage）
-                dets, ms = self.detector.infer_gpu(self.pipeline)
-            except Exception as e:
-                self.log(f"[GPU] 管线故障：{e}——推理已停止")
-                self._force_stop()
-                return
+            else:
+                dets, ms = self.boxes, self._last_ms
             # 预览回读：新帧即回读，但限频60Hz——readback的CopyResource+Map会
             # 强制GPU同步，捕获率240Hz时逐帧回读会在热循环里叠加同步开销。
             # 发布率即预览有效帧率（单层节流语义不变），60fps预览足够流畅。
@@ -726,33 +729,35 @@ class Engine:
                 self.frame = frame
                 self.frame_seq += 1
         # —— 自适应拍频（移植C++版v179/v194）——
-        # 重复帧不推理无意义，但拍频必须稳定：画面更新后最多1拍即被推理。
+        # EMA/降拍只统计真实推理帧（重复帧不推理，无新耗时样本）。
         # GPU被游戏抢占时降拍让路（游戏不掉帧，恢复后自动回满拍）——
         # 这是3080级满载显卡上"游戏内卡顿吸不住"的解药。
         user_fps = max(30.0, float(self.cfg.get("detect_fps", 240)))
-        auto = self._auto_fps or user_fps
-        ema = self._infer_ema
-        ema = ms if ema <= 0.0 else ema * 0.9 + ms * 0.1
-        self._infer_ema = ema
-        if ms > 150.0:
-            # 尖峰：游戏场景加载/大图切换抢占GPU——立即降拍30让游戏先跑
-            if auto > 30.0:
-                auto = 30.0
-                self.log(f"[拍频] 单帧{ms:.0f}ms，GPU被游戏抢占，降拍30让路（恢复后自动回满）")
-            self._ovl = 0
-        elif ema > 10.0:
-            self._ovl += 1
-            if self._ovl > 60 and auto > 75.0:   # 连续0.5秒超载才降，偶发尖峰不误触发
-                auto = 75.0
+        if new_frame:
+            auto = self._auto_fps or user_fps
+            ema = self._infer_ema
+            ema = ms if ema <= 0.0 else ema * 0.9 + ms * 0.1
+            self._infer_ema = ema
+            if ms > 150.0:
+                # 尖峰：游戏场景加载/大图切换抢占GPU——立即降拍30让游戏先跑
+                if auto > 30.0:
+                    auto = 30.0
+                    self.log(f"[拍频] 单帧{ms:.0f}ms，GPU被游戏抢占，降拍30让路（恢复后自动回满）")
                 self._ovl = 0
-                self.log("[拍频] 推理持续超载，降拍75让路（恢复后自动回满）")
-        else:
-            self._ovl = 0
-            if ema < 5.0 and auto < user_fps:
-                auto = user_fps
-                self.log("[拍频] 负载恢复，回满拍")
-        self._auto_fps = auto
+            elif ema > 10.0:
+                self._ovl += 1
+                if self._ovl > 60 and auto > 75.0:   # 连续0.5秒超载才降，偶发尖峰不误触发
+                    auto = 75.0
+                    self._ovl = 0
+                    self.log("[拍频] 推理持续超载，降拍75让路（恢复后自动回满）")
+            else:
+                self._ovl = 0
+                if ema < 5.0 and auto < user_fps:
+                    auto = user_fps
+                    self.log("[拍频] 负载恢复，回满拍")
+            self._auto_fps = auto
         # 拍频对齐：绝对时刻累加，落后则重新对齐——防降拍后连跑不睡眠（拍频失效）
+        auto = self._auto_fps or user_fps
         self._next_t += 1.0 / auto
         now2 = time.perf_counter()
         if self._next_t < now2:
