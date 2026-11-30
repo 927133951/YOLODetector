@@ -140,6 +140,9 @@ class App:
         self._setup_scroll()
         self._build_ui()
         self.root.bind("<Configure>", self._on_root_resize)   # 拖角等比缩放内容
+        self._sizing_edge = 0      # 最近一次WM_SIZING拖拽方向代号（见_install_sizing_hook）
+        self._sizing_t = 0.0       # 该代号的时间戳（新鲜度窗口）
+        self._wm_proc = self._install_sizing_hook()
         self._apply_root_guard()
         self._apply_root_taskbar_hide()   # 主窗口默认不进任务栏/Alt-Tab
         self._home_prev = False
@@ -924,10 +927,56 @@ class App:
             self.root.geometry(f"{int(521 * s + 24)}x{int(work_h * 0.92)}")
         except Exception:
             pass
+    def _install_sizing_hook(self):
+        """子类化窗口过程截获WM_SIZING(0x0214)取拖拽方向：wParam=
+        WMSZ_LEFT(1)/RIGHT(2)/TOP(3)/TOPLEFT(4)/TOPRIGHT(5)/BOTTOM(6)/
+        BOTTOMLEFT(7)/BOTTOMRIGHT(8)。tkinter的<Configure>只报新宽高不报
+        方向，无法区分拖边还是拖角。另截WM_SIZE(0x0005)且wParam==2
+        (SIZE_MAXIMIZED)按右下角(8)处理（最大化=内容等比铺满）。
+        返回回调对象由调用方永久持有——ctypes回调对象被GC释放=窗口过程
+        变悬空函数指针，下次任何消息都崩（与GC毒对象同理）"""
+        try:
+            u32 = ctypes.windll.user32
+            u32.GetParent.argtypes = [ctypes.c_void_p]
+            u32.GetParent.restype = ctypes.c_void_p
+            hwnd = u32.GetParent(self.root.winfo_id())
+            if not hwnd:
+                return None
+            # 64位要点：不显式声明argtypes/restype时ctypes默认按c_int传参，
+            # 截断句柄/函数指针 → 崩溃或CallWindowProc失效
+            u32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            u32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+            u32.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+            u32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+            u32.CallWindowProcW.argtypes = [ctypes.c_ssize_t, ctypes.c_void_p,
+                                            ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+            u32.CallWindowProcW.restype = ctypes.c_ssize_t
+            old = u32.GetWindowLongPtrW(hwnd, -4)   # GWLP_WNDPROC
+
+            def proc(h, msg, wp, lp):
+                if msg == 0x0214:                 # WM_SIZING：wp=拖拽边/角代号
+                    self._sizing_edge, self._sizing_t = wp, time.perf_counter()
+                elif msg == 0x0005 and wp == 2:   # WM_SIZE + SIZE_MAXIMIZED
+                    self._sizing_edge, self._sizing_t = 8, time.perf_counter()
+                return u32.CallWindowProcW(old, h, msg, wp, lp)
+
+            WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_void_p,
+                                         ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t)
+            new = WNDPROC(proc)
+            u32.SetWindowLongPtrW(hwnd, -4, new)
+            return new
+        except Exception:
+            return None
     def _on_root_resize(self, e):
-        """拖窗口边缘缩放：宽度变化>7%时防抖260ms重建UI，内容等比跟随"""
+        """拖窗口四角等比缩放内容（宽度变化>7%防抖260ms重建UI）；
+        拖上下左右边缘只改窗口尺寸、内容保持原缩放——拖边通常只想
+        看更多日志行而非缩放内容。方向由WM_SIZING钩子提供（1.0s新鲜度
+        窗口防过期代号误触发程序性改尺寸的缩放）"""
         if e.widget is not self.root or e.width < 220:
             return
+        if self._sizing_edge not in (4, 5, 7, 8) \
+                or time.perf_counter() - self._sizing_t > 1.0:
+            return   # 拖边/程序性改尺寸：不缩放
         tgt = e.width / 545.0
         if abs(tgt - self._ui_scale) / max(self._ui_scale, 0.1) <= 0.07:
             return
