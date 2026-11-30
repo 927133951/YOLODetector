@@ -3,6 +3,7 @@
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 import os
+import json
 import time
 import queue
 import ctypes
@@ -16,8 +17,10 @@ HOTKEY_NAMES = list(cfg.HOTKEY_VK.keys()) + ["自定义"]
 
 class ToolTip:
     """悬停说明气泡：鼠标悬停参数标签/控件后显示调参说明"""
-    def __init__(self, widget, text, delay=350):
+    def __init__(self, widget, text, delay=350, font=None, wrap=440):
         self.widget, self.text, self.delay = widget, text, delay
+        self.font = font or ("Microsoft YaHei UI", 9)
+        self.wrap = wrap
         self._after = None
         self._tw = None
         widget.bind("<Enter>", self._schedule, add="+")
@@ -49,8 +52,8 @@ class ToolTip:
                          highlightbackground="#00b4ff")
         frame.pack(fill="both", expand=True)
         tk.Label(frame, text=self.text, bg="#0c0e11", fg="#dfe3ea",
-                 justify="left", wraplength=440, padx=9, pady=6,
-                 font=("Microsoft YaHei UI", 9)).pack()
+                 justify="left", wraplength=max(220, int(self.wrap)), padx=9, pady=6,
+                 font=self.font).pack()
 
     def _hide(self, _e=None):
         self._cancel()
@@ -102,9 +105,9 @@ TIP_OFFSET = ("准星偏移：游戏准星不在屏幕正中心时的手动补�
 TIP_ANTI = "防截屏：让本窗口对微信/QQ/OBS等截图、录屏软件不可见，不影响游戏。"
 TIP_TRIGGER = ("触发辅助（自动开枪）：勾选启用后，按住触发键时准星进入\n"
                "所选类别目标框内即自动点击左键开枪。\n"
-               "连发间隔在下方参数区「触发间隔」调节；目标框判定有3px容差。\n"
+               "触发热键下拉与「触发间隔」滑条在本行内，关闭开关时自动隐藏；\n"
                "跟随辅助总开关关闭时，触发辅助一并停用。\n"
-               "注意：不要与跟随触发热键设成同一个键。")
+               "注意：不要与跟随/瞬狙热键设成同一个键。")
 TIP_HOTKEY = ("触发热键：按住该键时启用跟随辅助。\n"
               "可选预设键，或选'自定义'输入VK码(十进制，可查虚拟键码表)。")
 TIP_PANIC = "紧急停止：推理中按下立即停止全部鼠标控制。\n失控时的保底手段，建议保持End。"
@@ -127,16 +130,31 @@ class App:
         self.previewing = False
         self.class_widgets = {}
         self.class_built = False
+        self._ui_scale = 1.0
+        self._rsz_after = None
         self._logq = queue.Queue()
         engine.log = self._log
+        self._apply_screen_scale()   # 按软件所在显示器分辨率自适应缩放（必须先于_build_ui）
+        self._set_fonts(self._ui_scale)   # 生成当前缩放下的字体组（先于_build_ui）
         self._build_style()
         self._setup_scroll()
         self._build_ui()
+        self.root.bind("<Configure>", self._on_root_resize)   # 拖角等比缩放内容
         self._apply_root_guard()
         self._apply_root_taskbar_hide()   # 主窗口默认不进任务栏/Alt-Tab
         self._home_prev = False
         self.root.after(50, self._poll_home_key)   # Home键显隐主界面
         self.root.after(200, self._poll_status)
+    def _set_fonts(self, s):
+        """生成缩放后的字体组（负值=像素字号，跨DPI精确）。_build_ui全部引用
+        这些tuple，拖角缩放重建UI时字号自动跟随"""
+        px = lambda b: -max(9, int(round(b * s)))
+        self.f8 = ("Microsoft YaHei UI", px(11))     # 8pt基准
+        self.f9 = ("Microsoft YaHei UI", px(12))    # 9pt基准
+        self.f10 = ("Microsoft YaHei UI", px(13))   # 10pt基准
+        self.f10b = ("Microsoft YaHei UI", px(13), "bold")
+        self.f11b = ("Microsoft YaHei UI", px(15), "bold")
+        self.f15b = ("Microsoft YaHei UI", px(20), "bold")
     def _apply_root_taskbar_hide(self):
         """主窗口默认不进任务栏/Alt-Tab（WS_EX_TOOLWINDOW，无勾选项）"""
         try:
@@ -230,10 +248,10 @@ class App:
         self.canvas.yview_scroll(-1 * (event.delta // 120), "units")
     def _title_label(self, parent, text):
         return tk.Label(parent, text=text, bg=parent["bg"], fg=self.accent,
-                        font=("Microsoft YaHei UI", 10, "bold"), anchor="w")
+                        font=self.f10b, anchor="w")
     def _tip(self, widget, text):
-        """给控件挂悬停说明"""
-        ToolTip(widget, text)
+        """给控件挂悬停说明（字号/换行宽随界面缩放）"""
+        ToolTip(widget, text, font=self.f9, wrap=440 * self._ui_scale)
     def _panel(self):
         return tk.Frame(self.body, bg=self.panel, highlightthickness=1,
                         highlightbackground="#2a2f3a")
@@ -250,22 +268,22 @@ class App:
         head = tk.Frame(self.body, bg=self.bg)
         head.pack(fill="x", padx=14, pady=(10, 4))
         tk.Label(head, text="⊙ CCTools", bg=self.bg, fg=self.accent,
-                 font=("Microsoft YaHei UI", 15, "bold")).pack(side="left")
+                 font=self.f15b).pack(side="left")
         # —— 模型与检测参数 ——
         p1 = self._panel()
         p1.pack(fill="x", padx=14, pady=4)
         p1.columnconfigure(1, weight=1)  # 文本列弹性伸缩，保证右侧按钮不被挤出
         self.lbl_model = tk.Label(p1, text="模型：加载中...", bg=self.panel, fg=self.dim,
-                                  font=("Microsoft YaHei UI", 9), anchor="w")
+                                  font=self.f9, anchor="w")
         self.lbl_model.grid(row=0, column=0, columnspan=2, sticky="we", **pad)
         self.btn_model = tk.Button(p1, text="⟳ 选择模型", bg="#2a2f3a", fg=self.fg,
                                    activebackground="#3a4150",
                   activeforeground=self.fg, relief="flat", bd=0, cursor="hand2", width=10,
-                  font=("Microsoft YaHei UI", 9), command=self._choose_model)
+                  font=self.f9, command=self._choose_model)
         self.btn_model.grid(
             row=0, column=2, sticky="e", **pad)
         conf_lbl = tk.Label(p1, text="置信度阈值", bg=self.panel, fg=self.fg,
-                            font=("Microsoft YaHei UI", 10))
+                            font=self.f10)
         conf_lbl.grid(row=1, column=0, sticky="w", **pad)
         self._tip(conf_lbl, TIP_CONF)
         self.conf_var = tk.DoubleVar(value=self.engine.cfg["conf"])
@@ -276,30 +294,30 @@ class App:
         self._tip(sc, TIP_CONF)
         sc.config(command=lambda v: self.engine.update_cfg("conf", float(v)))
         cap_lbl = tk.Label(p1, text="捕获区域", bg=self.panel, fg=self.fg,
-                           font=("Microsoft YaHei UI", 10))
+                           font=self.f10)
         cap_lbl.grid(row=2, column=0, sticky="w", **pad)
         self._tip(cap_lbl, TIP_CAP)
         size0 = int(self.engine.cfg.get("capture_size", 448))
         self.cap_text = tk.StringVar(value=f"屏幕中心 {size0}×{size0}")
         self.lbl_cap = tk.Label(p1, textvariable=self.cap_text,
                                 bg=self.panel, fg=self.green,
-                                font=("Microsoft YaHei UI", 10, "bold"))
+                                font=self.f10b)
         self.lbl_cap.grid(row=2, column=1, columnspan=2, sticky="w", **pad)
         self._tip(self.lbl_cap, TIP_CAP)
         str_lbl = tk.Label(p1, text="目标策略", bg=self.panel, fg=self.fg,
-                           font=("Microsoft YaHei UI", 10))
+                           font=self.f10)
         str_lbl.grid(row=3, column=0, sticky="w", **pad)
         self._tip(str_lbl, TIP_STRATEGY)
         self.strategy_var = tk.StringVar(
             value=str(self.engine.cfg.get("strategy", "最近中心")))
         self.str_cb = ttk.Combobox(p1, textvariable=self.strategy_var,
                                    values=["最近中心", "最高置信度"], state="readonly",
-                                   width=30, font=("Microsoft YaHei UI", 10))
+                                   width=30, font=self.f10)
         self.str_cb.grid(row=3, column=1, columnspan=2, sticky="w", **pad)
         self._tip(self.str_cb, TIP_STRATEGY)
         self.str_cb.bind("<<ComboboxSelected>>", self._strategy_changed)
         anti_lbl = tk.Label(p1, text="防截屏捕获", bg=self.panel, fg=self.fg,
-                            font=("Microsoft YaHei UI", 10))
+                            font=self.f10)
         anti_lbl.grid(row=4, column=0, sticky="w", **pad)
         self._tip(anti_lbl, TIP_ANTI)
         self.anti_var = tk.BooleanVar(value=bool(self.engine.cfg.get("anti_capture", True)))
@@ -307,12 +325,12 @@ class App:
                        variable=self.anti_var, bg=self.panel, fg=self.dim,
                        selectcolor="#22262e", activebackground=self.panel,
                        activeforeground=self.fg, highlightthickness=0, bd=0,
-                       font=("Microsoft YaHei UI", 9),
+                       font=self.f9,
                        command=self._anti_capture_changed).grid(row=4, column=1, columnspan=2,
                                                                 sticky="w", **pad)
         # —— 捕获方式（独立一行，避免右侧被裁切）——
         capm_lbl = tk.Label(p1, text="捕获方式", bg=self.panel, fg=self.fg,
-                            font=("Microsoft YaHei UI", 10))
+                            font=self.f10)
         capm_lbl.grid(row=5, column=0, sticky="w", **pad)
         self._tip(capm_lbl, "捕获方式：WGC=Windows Graphics Capture（推荐）；\n"
                      "DXGI=桌面复制引擎。帧纹理均GPU直通进管线，无CPU拷贝。")
@@ -324,23 +342,23 @@ class App:
         cur_m = cur_m if cur_m in self.capm_keys else "wgc"
         self.capm_var = tk.StringVar(value=self.capm_names[self.capm_keys.index(cur_m)])
         self.capm_cb = ttk.Combobox(mf, textvariable=self.capm_var, values=self.capm_names,
-                               state="readonly", width=30, font=("Microsoft YaHei UI", 10))
+                               state="readonly", width=30, font=self.f10)
         self.capm_cb.pack(side="left")
         self.capm_cb.bind("<<ComboboxSelected>>", self._capture_method_changed)
         # —— 捕获微调 ——
         fine_lbl = tk.Label(p1, text="捕获微调", bg=self.panel, fg=self.fg,
-                            font=("Microsoft YaHei UI", 10))
+                            font=self.f10)
         fine_lbl.grid(row=6, column=0, sticky="w", **pad)
         self._tip(fine_lbl, TIP_CAP + "\n" + TIP_MON)
         cf = tk.Frame(p1, bg=self.panel)
         cf.grid(row=6, column=1, columnspan=2, sticky="w", **pad)
         size_lbl = tk.Label(cf, text="区域大小", bg=self.panel, fg=self.dim,
-                            font=("Microsoft YaHei UI", 9))
+                            font=self.f9)
         size_lbl.pack(side="left", padx=(0, 4))
         self._tip(size_lbl, TIP_CAP)
         self.capsize_var = tk.StringVar(value=f"{int(self.engine.cfg.get('capture_size', 640))}")
         self.capsize_lbl = tk.Label(cf, textvariable=self.capsize_var, bg=self.panel,
-                                    fg=self.green, font=("Microsoft YaHei UI", 9))
+                                    fg=self.green, font=self.f9)
         self.capsize_lbl.pack(side="left")
         self._tip(self.capsize_lbl, TIP_CAP)
         # 显示器列表用Engine在TRT加载前缓存的快照——模型加载期间并发调用
@@ -354,23 +372,23 @@ class App:
         cur_idx = self.mon_devs.index(cur) if cur in self.mon_devs else 0
         self.mon_var = tk.StringVar(value=self.mon_names[cur_idx])
         self.mon_cb = ttk.Combobox(cf, textvariable=self.mon_var, values=self.mon_names,
-                              state="readonly", width=10, font=("Microsoft YaHei UI", 9))
+                              state="readonly", width=10, font=self.f9)
         self.mon_cb.pack(side="left")
         self._tip(self.mon_cb, TIP_MON)
         self.mon_cb.bind("<<ComboboxSelected>>", self._monitor_changed)
         off_lbl = tk.Label(cf, text="准星偏移", bg=self.panel, fg=self.dim,
-                           font=("Microsoft YaHei UI", 9))
+                           font=self.f9)
         off_lbl.pack(side="left", padx=(14, 0))
         self._tip(off_lbl, TIP_OFFSET)
         self.dx_var = tk.IntVar(value=int(self.engine.cfg.get("crosshair_dx", 0)))
         self.dy_var = tk.IntVar(value=int(self.engine.cfg.get("crosshair_dy", 0)))
         for lab, var, key in (("X", self.dx_var, "crosshair_dx"), ("Y", self.dy_var, "crosshair_dy")):
             tk.Label(cf, text=lab, bg=self.panel, fg=self.dim,
-                     font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(10, 2))
+                     font=self.f9).pack(side="left", padx=(10, 2))
             sp = tk.Spinbox(cf, from_=-300, to=300, width=5, textvariable=var,
                             bg="#22262e", fg=self.fg, buttonbackground="#2a2f3a",
                             relief="flat", insertbackground=self.fg,
-                            font=("Microsoft YaHei UI", 9))
+                            font=self.f9)
             sp.pack(side="left")
             var.trace_add("write", lambda *a, k=key, v=var: self._spin_changed(k, v))
         # —— 识别类别 ——
@@ -382,11 +400,11 @@ class App:
         btns.grid(row=0, column=2, sticky="e", **pad)
         tk.Button(btns, text="全选", bg="#2a2f3a", fg=self.fg, activebackground="#3a4150",
                   activeforeground=self.fg, relief="flat", bd=0, width=6, cursor="hand2",
-                  font=("Microsoft YaHei UI", 9),
+                  font=self.f9,
                   command=lambda: self._set_all_classes(True)).pack(side="left", padx=2)
         tk.Button(btns, text="全不选", bg="#2a2f3a", fg=self.fg, activebackground="#3a4150",
                   activeforeground=self.fg, relief="flat", bd=0, width=6, cursor="hand2",
-                  font=("Microsoft YaHei UI", 9),
+                  font=self.f9,
                   command=lambda: self._set_all_classes(False)).pack(side="left", padx=2)
         self.class_canvas = tk.Canvas(p2, bg=self.panel, highlightthickness=0, height=66)
         self.class_canvas.grid(row=1, column=0, columnspan=3, sticky="we", padx=10, pady=(0, 8))
@@ -395,7 +413,7 @@ class App:
         p3.pack(fill="x", padx=14, pady=4)
         self._title_label(p3, "── 鼠标设置").grid(row=0, column=0, columnspan=3, sticky="w", **pad)
         be_lbl = tk.Label(p3, text="鼠标后端", bg=self.panel, fg=self.fg,
-                          font=("Microsoft YaHei UI", 10))
+                          font=self.f10)
         be_lbl.grid(row=1, column=0, sticky="w", **pad)
         self._tip(be_lbl, TIP_BACKEND)
         bf = tk.Frame(p3, bg=self.panel)
@@ -406,14 +424,14 @@ class App:
             tk.Radiobutton(bf, text=text, value=val, variable=self.backend_var,
                            bg=self.panel, fg=self.dim, selectcolor="#22262e",
                            activebackground=self.panel, activeforeground=self.fg,
-                           highlightthickness=0, bd=0, font=("Microsoft YaHei UI", 9),
+                           highlightthickness=0, bd=0, font=self.f9,
                            command=self._backend_changed).pack(side="left", padx=(0, 14))
         self.inv_var = tk.BooleanVar(value=bool(self.engine.cfg.get("invert_y", False)))
         inv_cb = tk.Checkbutton(p3, text="Y轴反向（仅平滑移动路径有效）",
                                 variable=self.inv_var, bg=self.panel, fg=self.dim,
                                 selectcolor="#22262e", activebackground=self.panel,
                                 activeforeground=self.fg, highlightthickness=0, bd=0,
-                                font=("Microsoft YaHei UI", 9),
+                                font=self.f9,
                                 command=self._invert_changed)
         inv_cb.grid(row=2, column=1, columnspan=2, sticky="w", **pad)
         self._tip(inv_cb, TIP_INVERT)
@@ -422,39 +440,39 @@ class App:
         p4.pack(fill="x", padx=14, pady=4)
         self._title_label(p4, "── 热键与控制参数").grid(row=0, column=0, columnspan=4, sticky="w", **pad)
         hk_lbl = tk.Label(p4, text="触发热键", bg=self.panel, fg=self.fg,
-                          font=("Microsoft YaHei UI", 10))
+                          font=self.f10)
         hk_lbl.grid(row=1, column=0, sticky="w", **pad)
         self._tip(hk_lbl, TIP_HOTKEY)
         hf = tk.Frame(p4, bg=self.panel)
         hf.grid(row=1, column=1, columnspan=3, sticky="w", **pad)
         self.hotkey_var = tk.StringVar(value=self.engine.cfg.get("hotkey_name", "鼠标侧键X2"))
         hk_cb = ttk.Combobox(hf, textvariable=self.hotkey_var, values=HOTKEY_NAMES,
-                             state="readonly", width=14, font=("Microsoft YaHei UI", 10))
+                             state="readonly", width=14, font=self.f10)
         hk_cb.pack(side="left")
         hk_cb.bind("<<ComboboxSelected>>", self._hotkey_changed)
         self.vk_entry = tk.Entry(hf, width=6, bg="#22262e", fg=self.fg,
                                  insertbackground=self.fg, relief="flat",
-                                 font=("Microsoft YaHei UI", 9))
+                                 font=self.f9)
         self.vk_entry.insert(0, str(int(self.engine.cfg.get("vk", 0x06))))
         self.vk_entry.pack(side="left", padx=(8, 0))
         self.vk_entry.bind("<KeyRelease>", self._vk_typed)
         tk.Label(hf, text="长按触发 · 选'自定义'后输入VK码(十进制)", bg=self.panel, fg=self.dim,
-                 font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(12, 0))
+                 font=self.f9).pack(side="left", padx=(12, 0))
         pk_lbl = tk.Label(p4, text="紧急停止", bg=self.panel, fg=self.fg,
-                          font=("Microsoft YaHei UI", 10))
+                          font=self.f10)
         pk_lbl.grid(row=2, column=0, sticky="w", **pad)
         self._tip(pk_lbl, TIP_PANIC)
         pf = tk.Frame(p4, bg=self.panel)
         pf.grid(row=2, column=1, columnspan=3, sticky="w", **pad)
         self.panic_var = tk.StringVar(value=self.engine.cfg.get("panic_name", "End"))
         pk_cb = ttk.Combobox(pf, textvariable=self.panic_var, values=list(cfg.HOTKEY_VK.keys()),
-                             state="readonly", width=14, font=("Microsoft YaHei UI", 10))
+                             state="readonly", width=14, font=self.f10)
         pk_cb.pack(side="left")
         pk_cb.bind("<<ComboboxSelected>>", self._panic_changed)
         tk.Label(pf, text="推理中按下立即停止全部控制", bg=self.panel, fg=self.dim,
-                 font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(12, 0))
+                 font=self.f9).pack(side="left", padx=(12, 0))
         ae_lbl = tk.Label(p4, text="跟随辅助", bg=self.panel, fg=self.fg,
-                          font=("Microsoft YaHei UI", 10))
+                          font=self.f10)
         ae_lbl.grid(row=3, column=0, sticky="w", **pad)
         self._tip(ae_lbl, TIP_AEN)
         af = tk.Frame(p4, bg=self.panel)
@@ -462,59 +480,74 @@ class App:
         self.aen_var = tk.StringVar(value=self.engine.cfg.get("aim_enable_name", "F8"))
         ae_cb = ttk.Combobox(af, textvariable=self.aen_var,
                              values=list(cfg.HOTKEY_VK.keys()) + ["自定义"],
-                             state="readonly", width=14, font=("Microsoft YaHei UI", 10))
+                             state="readonly", width=14, font=self.f10)
         ae_cb.pack(side="left")
         ae_cb.bind("<<ComboboxSelected>>", self._aim_enable_changed)
         self.aevk_entry = tk.Entry(af, width=6, bg="#22262e", fg=self.fg,
                                    insertbackground=self.fg, relief="flat",
-                                   font=("Microsoft YaHei UI", 9))
+                                   font=self.f9)
         self.aevk_entry.insert(0, str(int(self.engine.cfg.get("aim_enable_vk", 0x77))))
         self.aevk_entry.pack(side="left", padx=(8, 0))
         self.aevk_entry.bind("<KeyRelease>", self._aevk_typed)
         tk.Label(af, text="按下切换跟随辅助开/关（信息显示在日志与状态栏）", bg=self.panel, fg=self.dim,
-                 font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(12, 0))
-        # —— 触发辅助（自动开枪）——
-        tg_lbl = tk.Label(p4, text="触发辅助", bg=self.panel, fg=self.fg,
-                          font=("Microsoft YaHei UI", 10))
-        tg_lbl.grid(row=5, column=0, sticky="w", **pad)
-        self._tip(tg_lbl, TIP_TRIGGER)
-        tf = tk.Frame(p4, bg=self.panel)
-        tf.grid(row=5, column=1, columnspan=3, sticky="w", **pad)
+                 font=self.f9).pack(side="left", padx=(12, 0))
+        # —— 触发辅助（自动开枪）：开关+热键+间隔同模块，关闭时隐藏参数 ——
+        tgf = tk.Frame(p4, bg=self.panel)
+        tgf.grid(row=13, column=0, columnspan=4, sticky="w", padx=14, pady=2)
         self.trig_var = tk.BooleanVar(value=bool(self.engine.cfg.get("trigger_enabled", False)))
-        tk.Checkbutton(tf, text="自动开枪（准星进框即点）", variable=self.trig_var,
-                       bg=self.panel, fg=self.dim, selectcolor="#22262e",
+        tk.Checkbutton(tgf, text="触发辅助", variable=self.trig_var,
+                       bg=self.panel, fg=self.fg, selectcolor="#22262e",
                        activebackground=self.panel, activeforeground=self.fg,
-                       highlightthickness=0, bd=0, font=("Microsoft YaHei UI", 9),
-                       command=self._trigger_changed).pack(side="left", padx=(0, 14))
+                       highlightthickness=0, bd=0, font=self.f9,
+                       command=self._trigger_changed).pack(side="left")
+        tk.Label(tgf, text="", bg=self.panel).pack(side="left")
         self.trig_hk_var = tk.StringVar(value=str(self.engine.cfg.get("trigger_name", "未设置")))
-        tg_cb = ttk.Combobox(tf, textvariable=self.trig_hk_var,
-                             values=list(cfg.HOTKEY_VK.keys()),
-                             state="readonly", width=12, font=("Microsoft YaHei UI", 9))
-        tg_cb.pack(side="left")
-        self._tip(tg_cb, "触发辅助按住键：按住时准星进入目标框自动开枪。\n"
-                         "不要与跟随触发热键设成同一个键。")
-        tg_cb.bind("<<ComboboxSelected>>", self._trigger_changed)
+        self.trig_hk_pad = {"side": "left"}
+        self.trig_cb = ttk.Combobox(tgf, textvariable=self.trig_hk_var,
+                                    values=list(cfg.HOTKEY_VK.keys()),
+                                    state="readonly", width=12,
+                                    font=self.f9)
+        self.trig_cb.pack(**self.trig_hk_pad)
+        self._tip(self.trig_cb, "触发辅助按住键：按住时准星进入目标框自动开枪。\n"
+                                "不要与跟随/瞬狙热键设成同一个键。")
+        self.trig_cb.bind("<<ComboboxSelected>>", self._trigger_changed)
+        self.ti_lbl = tk.Label(tgf, text="触发间隔", bg=self.panel, fg=self.fg,
+                               font=self.f9)
+        self.ti_pad = {"side": "left", "padx": (16, 6)}
+        self.ti_lbl.pack(**self.ti_pad)
+        self.ti_var = tk.DoubleVar(value=float(self.engine.cfg.get("trigger_delay_ms", 50.0)))
+        self.ti_scale = tk.Scale(tgf, variable=self.ti_var, from_=10, to=300,
+                                 resolution=10, orient="horizontal", length=130,
+                                 bg=self.panel, fg=self.fg, highlightthickness=0,
+                                 troughcolor="#2a2f3a", bd=0, showvalue=True,
+                                 font=self.f8,
+                                 command=lambda v: self.engine.update_cfg("trigger_delay_ms", float(v)))
+        self.ti_scale.pack(side="left", padx=(0, 6))
+        self._tip(self.ti_lbl, PARAM_TIPS["trigger_delay_ms"])
+        self._tip(self.ti_scale, PARAM_TIPS["trigger_delay_ms"])
+        self._trigger_toggle()
         win_lbl = tk.Label(p4, text="生效窗口", bg=self.panel, fg=self.fg,
-                           font=("Microsoft YaHei UI", 10))
+                           font=self.f10)
         win_lbl.grid(row=4, column=0, sticky="w", **pad)
         self._tip(win_lbl, TIP_WIN)
         wf = tk.Frame(p4, bg=self.panel)
         wf.grid(row=4, column=1, columnspan=3, sticky="w", **pad)
         self.win_var = tk.StringVar(value=self.engine.cfg.get("win_filter", "") or "")
         we = tk.Entry(wf, textvariable=self.win_var, width=22, bg="#22262e", fg=self.fg,
-                      insertbackground=self.fg, relief="flat", font=("Microsoft YaHei UI", 9))
+                      insertbackground=self.fg, relief="flat", font=self.f9)
         we.pack(side="left")
         self.win_var.trace_add("write", self._win_changed)
         tk.Label(wf, text="仅游戏窗口生效（标题包含关键字），留空=全局", bg=self.panel, fg=self.dim,
-                 font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(10, 0))
+                 font=self.f9).pack(side="left", padx=(10, 0))
         params = (
             ("NMS IoU", "nms_iou", 0.3, 0.7, 0.05, 0), ("检测帧率上限", "detect_fps", 60.0, 240.0, 10.0, 1),
             ("跟随范围(px)", "fov_radius", 0.0, 300.0, 5.0, 0), ("跟随判定(px)", "lock_radius", 5.0, 40.0, 1.0, 1),
             ("跟随点Y偏移", "aim_offset_y", -0.5, 0.5, 0.05, 0), ("鼠标速度", "aim_speed", 0.1, 1.0, 0.05, 1),
             ("收尾死区(px)", "deadzone", 1.0, 6.0, 0.5, 0),
-            ("视角增益K", "sens_k", 0.5, 6.0, 0.05, 0), ("触发间隔(ms)", "trigger_delay_ms", 10.0, 300.0, 10.0, 1),
+            ("视角增益K", "sens_k", 0.5, 6.0, 0.05, 0),
         )
         self._param_vars = {}
+        self._param_vars["trigger_delay_ms"] = self.ti_var   # 触发模块在循环前构建
         for i, (text, key, frm, to, res, col) in enumerate(params):
             self._param_scale(p4, 6 + i // 2, text, key, frm, to, res, col,
                               PARAM_TIPS.get(key, ""))
@@ -525,14 +558,14 @@ class App:
         ck = tk.Checkbutton(cuf, text="曲线平滑", variable=self.curve_var,
                             bg=self.panel, fg=self.fg, selectcolor="#22262e",
                             activebackground=self.panel, activeforeground=self.fg,
-                            highlightthickness=0, bd=0, font=("Microsoft YaHei UI", 9),
+                            highlightthickness=0, bd=0, font=self.f9,
                             command=self._curve_changed)
         ck.pack(side="left")
         self._tip(ck, "曲线平滑：鼠标沿贝塞尔弧线接近目标（拟人轨迹），\n"
                       "方向弯曲、步长不变（收敛速率/增益K标定不受影响）。\n"
                       "开启后显示「曲线强度」滑条；关闭=直线收敛。")
         self.cu_lbl = tk.Label(cuf, text="曲线强度", bg=self.panel, fg=self.fg,
-                               font=("Microsoft YaHei UI", 9))
+                               font=self.f9)
         self._cu_pad = {"side": "left", "padx": (16, 6)}
         self.cu_lbl.pack(**self._cu_pad)
         self.cu_var = tk.DoubleVar(value=float(self.engine.cfg.get("curve_strength", 0.18)))
@@ -540,13 +573,116 @@ class App:
                                  resolution=0.02, orient="horizontal", length=150,
                                  bg=self.panel, fg=self.fg, highlightthickness=0,
                                  troughcolor="#2a2f3a", bd=0, showvalue=True,
-                                 font=("Microsoft YaHei UI", 8),
+                                 font=self.f8,
                                  command=lambda v: self.engine.update_cfg("curve_strength", float(v)))
         self.cu_scale.pack(side="left", padx=(0, 6))
         self._tip(self.cu_lbl, PARAM_TIPS["curve_strength"])
         self._tip(self.cu_scale, PARAM_TIPS["curve_strength"])
         self._param_vars["curve_strength"] = self.cu_var
         self._curve_toggle()
+        # —— 瞬狙辅助：开关+热键+间隔+增益K同模块，关闭时隐藏参数 ——
+        snf = tk.Frame(p4, bg=self.panel)
+        snf.grid(row=12, column=0, columnspan=4, sticky="w", padx=14, pady=2)
+        snr1 = tk.Frame(snf, bg=self.panel)
+        snr1.pack(side="top", anchor="w")
+        snr2 = tk.Frame(snf, bg=self.panel)
+        snr2.pack(side="top", anchor="w")
+        self.snap_var = tk.BooleanVar(value=bool(self.engine.cfg.get("snap_enabled", False)))
+        sk = tk.Checkbutton(snr1, text="瞬狙辅助", variable=self.snap_var,
+                            bg=self.panel, fg=self.fg, selectcolor="#22262e",
+                            activebackground=self.panel, activeforeground=self.fg,
+                            highlightthickness=0, bd=0, font=self.f9,
+                            command=self._snap_changed)
+        sk.pack(side="left")
+        self._tip(sk, "瞬狙辅助（PK抓瞬）：按住瞬狙热键时，视口出现目标立即\n"
+                      "吸附，确认吸上（误差<12px）才自动开一枪——闭环判定，\n"
+                      "吸不上不会空枪。吸附点=「跟随点Y偏移」位置。\n"
+                      "吸附不稳调「瞬狙增益K」，连狙调「狙击间隔」。优先级高于跟随。")
+        self.snap_hk_var = tk.StringVar(value=str(self.engine.cfg.get("snap_name", "未设置")))
+        self.sn_pad = {"side": "left"}
+        self.sn_cb = ttk.Combobox(snr1, textvariable=self.snap_hk_var,
+                                  values=HOTKEY_NAMES, width=10, state="readonly",
+                                  font=self.f9)
+        self.sn_cb.pack(**self.sn_pad)
+        self._tip(self.sn_cb, "瞬狙热键：按住该键启用瞬狙辅助。\n"
+                              "不要与跟随/触发键相同，也别用右键(开镜会变灵敏度)。")
+        self.sn_cb.bind("<<ComboboxSelected>>", self._snap_changed)
+        self.sn_lbl = tk.Label(snr1, text="狙击间隔", bg=self.panel, fg=self.fg,
+                               font=self.f9)
+        self.sn_pad2 = {"side": "left", "padx": (16, 6)}
+        self.sn_lbl.pack(**self.sn_pad2)
+        self.sn_var = tk.DoubleVar(value=float(self.engine.cfg.get("snap_interval_ms", 400.0)))
+        self.sn_scale = tk.Scale(snr1, variable=self.sn_var, from_=0, to=1000,
+                                 resolution=10, orient="horizontal", length=130,
+                                 bg=self.panel, fg=self.fg, highlightthickness=0,
+                                 troughcolor="#2a2f3a", bd=0, showvalue=True,
+                                 font=self.f8,
+                                 command=lambda v: self.engine.update_cfg("snap_interval_ms", float(v)))
+        self.sn_scale.pack(side="left", padx=(0, 6))
+        self._tip(self.sn_lbl, "狙击间隔(ms)：吸上开一枪后的冷却。\n"
+                               "0=无间隔（吸上即开枪，可连狙）。")
+        self._tip(self.sn_scale, "狙击间隔(ms)：吸上开一枪后的冷却。\n"
+                                 "0=无间隔（吸上即开枪，可连狙）。")
+        self._param_vars["snap_interval_ms"] = self.sn_var
+        self.sk_lbl = tk.Label(snr2, text="瞬狙增益K", bg=self.panel, fg=self.fg,
+                               font=self.f9)
+        self.sk_pad = {"side": "left", "padx": (0, 6)}
+        self.sk_lbl.pack(**self.sk_pad)
+        self.sk_var = tk.DoubleVar(value=float(self.engine.cfg.get("snap_k", 1.0)))
+        self.sk_scale = tk.Scale(snr2, variable=self.sk_var, from_=0.3, to=6.0,
+                                 resolution=0.05, orient="horizontal", length=130,
+                                 bg=self.panel, fg=self.fg, highlightthickness=0,
+                                 troughcolor="#2a2f3a", bd=0, showvalue=True,
+                                 font=self.f8,
+                                 command=lambda v: self.engine.update_cfg("snap_k", float(v)))
+        self.sk_scale.pack(side="left", padx=(0, 6))
+        self._tip(self.sk_lbl, "瞬狙增益K：瞬狙吸附专用（与跟随「视角增益K」独立）。\n"
+                               "调法：按住瞬狙键看吸附——过冲甩开=K偏小→调大；\n"
+                               "吸不满/吸附慢=K偏大→调小。一步吸附不回弹即调准。")
+        self._tip(self.sk_scale, "瞬狙增益K：瞬狙吸附专用（与跟随「视角增益K」独立）。\n"
+                                 "调法：按住瞬狙键看吸附——过冲甩开=K偏小→调大；\n"
+                                 "吸不满/吸附慢=K偏大→调小。一步吸附不回弹即调准。")
+        self._param_vars["snap_k"] = self.sk_var
+        self.sp_lbl = tk.Label(snr2, text="瞬狙速度", bg=self.panel, fg=self.fg,
+                               font=self.f9)
+        self.sp_pad = {"side": "left", "padx": (16, 6)}
+        self.sp_lbl.pack(**self.sp_pad)
+        self.sp_var = tk.DoubleVar(value=float(self.engine.cfg.get("snap_speed", 1.0)))
+        self.sp_scale = tk.Scale(snr2, variable=self.sp_var, from_=0.2, to=1.0,
+                                 resolution=0.05, orient="horizontal", length=110,
+                                 bg=self.panel, fg=self.fg, highlightthickness=0,
+                                 troughcolor="#2a2f3a", bd=0, showvalue=True,
+                                 font=self.f8,
+                                 command=lambda v: self.engine.update_cfg("snap_speed", float(v)))
+        self.sp_scale.pack(side="left", padx=(0, 6))
+        self._tip(self.sp_lbl, "瞬狙速度：吸附步长占剩余误差的比例上限（与增益K平衡）。\n"
+                               "1.0=全速吸附（配合K标准=最快）；仍有点过冲就降到\n"
+                               "0.7~0.8；吸附太肉调回1.0并检查增益K是否调准。")
+        self._tip(self.sp_scale, "瞬狙速度：吸附步长占剩余误差的比例上限（与增益K平衡）。\n"
+                                 "1.0=全速吸附（配合K标准=最快）；仍有点过冲就降到\n"
+                                 "0.7~0.8；吸附太肉调回1.0并检查增益K是否调准。")
+        self._param_vars["snap_speed"] = self.sp_var
+        self.so_lbl = tk.Label(snr3 := tk.Frame(snf, bg=self.panel),
+                               text="瞬狙瞄点", bg=self.panel, fg=self.fg,
+                               font=self.f9)
+        snr3.pack(side="top", anchor="w")
+        self.so_lbl.pack(side="left", padx=(0, 6))
+        self.so_var = tk.DoubleVar(value=float(self.engine.cfg.get("snap_offset_y", -0.5)))
+        self.so_scale = tk.Scale(snr3, variable=self.so_var, from_=-0.5, to=0.5,
+                                 resolution=0.05, orient="horizontal", length=110,
+                                 bg=self.panel, fg=self.fg, highlightthickness=0,
+                                 troughcolor="#2a2f3a", bd=0, showvalue=True,
+                                 font=self.f8,
+                                 command=lambda v: self.engine.update_cfg("snap_offset_y", float(v)))
+        self.so_scale.pack(side="left", padx=(0, 6))
+        self._tip(self.so_lbl, "瞬狙瞄点：吸附瞄准框内位置。\n"
+                               "-0.5=框顶(爆头线，默认)，0=框中心，+0.5=框底。\n"
+                               "独立于跟随的「跟随点Y偏移」。")
+        self._tip(self.so_scale, "瞬狙瞄点：吸附瞄准框内位置。\n"
+                                 "-0.5=框顶(爆头线，默认)，0=框中心，+0.5=框底。\n"
+                                 "独立于跟随的「跟随点Y偏移」。")
+        self._param_vars["snap_offset_y"] = self.so_var
+        self._snap_toggle()
         # —— 启动与状态 ——
         p5 = self._panel()
         p5.pack(fill="x", padx=14, pady=4)
@@ -555,24 +691,24 @@ class App:
         self.btn_start = tk.Button(btnf, text="▶ 开始推理", bg="#0078d4", fg="white",
                                    activebackground="#1084e8", activeforeground="white",
                                    relief="flat", width=14, bd=0, cursor="hand2",
-                                   font=("Microsoft YaHei UI", 11, "bold"), command=self._toggle_run)
+                                   font=self.f11b, command=self._toggle_run)
         self.btn_start.pack(side="left", padx=(0, 10))
         self.btn_preview = tk.Button(btnf, text="⛶ 开启预览", bg="#2a2f3a", fg=self.fg,
                                      activebackground="#3a4150", activeforeground=self.fg,
                                      relief="flat", width=14, bd=0, cursor="hand2",
-                                     font=("Microsoft YaHei UI", 11, "bold"), command=self._toggle_preview)
+                                     font=self.f11b, command=self._toggle_preview)
         self.btn_preview.pack(side="left")
         self.btn_reset = tk.Button(btnf, text="⟲ 重置参数", bg="#2a2f3a", fg=self.fg,
                                    activebackground="#3a4150", activeforeground=self.fg,
                                    relief="flat", width=14, bd=0, cursor="hand2",
-                                   font=("Microsoft YaHei UI", 11, "bold"),
+                                   font=self.f11b,
                                    command=self._reset_params)
         self.btn_reset.pack(side="left", padx=(10, 0))
         self._tip(self.btn_reset, TIP_RESET)
         self.btn_cal = tk.Button(btnf, text="K自动标定", bg="#2a2f3a", fg=self.fg,
                                  activebackground="#3a4150", activeforeground=self.fg,
                                  relief="flat", width=14, bd=0, cursor="hand2",
-                                 font=("Microsoft YaHei UI", 11, "bold"),
+                                 font=self.f11b,
                                  command=self._calibrate_k)
         self.btn_cal.pack(side="left", padx=(10, 0))
         self._tip(self.btn_cal, "K自动标定：推理+预览运行中点击，程序自动小幅移动视角\n"
@@ -589,7 +725,7 @@ class App:
         self.prof_var = tk.StringVar(value="")
         self.prof_cb = ttk.Combobox(prf, textvariable=self.prof_var,
                                     values=cfg.list_profiles(), state="readonly",
-                                    width=20, font=("Microsoft YaHei UI", 10))
+                                    width=20, font=self.f10)
         self.prof_cb.pack(side="left")
         self._tip(self.prof_cb, "配置档案：保存当前全部参数（含热键/类别）为命名档案，\n"
                                 "换游戏时一键载入。下拉框点击时自动刷新列表。")
@@ -599,7 +735,7 @@ class App:
             tk.Button(prf, text=text, bg="#2a2f3a", fg=self.fg,
                       activebackground="#3a4150", activeforeground=self.fg,
                       relief="flat", bd=0, width=8, cursor="hand2",
-                      font=("Microsoft YaHei UI", 9), command=cmd).pack(side="left", padx=(8, 0))
+                      font=self.f9, command=cmd).pack(side="left", padx=(8, 0))
         stat = tk.Frame(p5, bg=self.panel)
         stat.pack(fill="x", padx=14, pady=(0, 10))
         self.status_vars = {}
@@ -608,16 +744,16 @@ class App:
             box = tk.Frame(stat, bg=self.panel)
             box.grid(row=0, column=i, padx=(0, 10), sticky="w")
             tk.Label(box, text=name, bg=self.panel, fg=self.dim,
-                     font=("Microsoft YaHei UI", 9)).pack(anchor="w")
+                     font=self.f9).pack(anchor="w")
             var = tk.StringVar(value="-")
             val_lbl = tk.Label(box, textvariable=var, bg=self.panel, fg=self.green,
-                               font=("Microsoft YaHei UI", 10, "bold"))
+                               font=self.f10b)
             val_lbl.pack(anchor="w")
             self.status_vars[name] = var
             self.status_labels[name] = val_lbl
         self.log_text = tk.Text(self.body, height=4, bg="#101216", fg="#9adfbf",
                                 insertbackground=self.fg, relief="flat", bd=0,
-                                font=("Microsoft YaHei UI", 9), state="disabled")
+                                font=self.f9, state="disabled")
         self.log_text.pack(fill="both", expand=True, padx=14, pady=(4, 10))
         self.log_text.tag_configure("dim", foreground="#5c6470")
         # 日志可复制：Ctrl+C 复制（无选中时复制全部），右键菜单含复制/清空
@@ -635,13 +771,13 @@ class App:
     def _param_scale(self, parent, row, text, key, frm, to, res, col, tip=""):
         pad = {"padx": 14, "pady": 2}
         lbl = tk.Label(parent, text=text, bg=parent["bg"], fg=self.fg,
-                       font=("Microsoft YaHei UI", 9))
+                       font=self.f9)
         lbl.grid(row=row, column=col * 2, sticky="w", **pad)
         var = tk.DoubleVar(value=float(self.engine.cfg.get(key, frm)))
         s = tk.Scale(parent, variable=var, from_=frm, to=to, resolution=res,
                      orient="horizontal", length=150, bg=parent["bg"], fg=self.fg,
                      highlightthickness=0, troughcolor="#2a2f3a", bd=0,
-                     showvalue=True, font=("Microsoft YaHei UI", 8))
+                     showvalue=True, font=self.f8)
         s.grid(row=row, column=col * 2 + 1, sticky="w", padx=(0, 6))
         s.config(command=lambda v, k=key: self.engine.update_cfg(k, float(v)))
         if tip:
@@ -713,14 +849,25 @@ class App:
         self.class_canvas.create_window((0, 0), window=inner, anchor="nw")
         ids = sorted(names.keys())
         saved = self.engine.get_selected_classes()   # 恢复上次保存的类别筛选（None=全选）
+        # 列数按内容实际宽度自适应（字体放大后固定4列会把名称裁切）：
+        # 测量最长项宽 → cols=画布宽÷项宽，行高按字体行距 → 画布高度自适应
+        import tkinter.font as _f
+        fontobj = _f.Font(family="Microsoft YaHei UI", size=self.f10[1])
+        longest = max((f"{cid}. {names[cid]}" for cid in ids), key=len)
+        item_w = fontobj.measure(longest) + 46   # +勾选框与内边距
+        cw = self.class_canvas.winfo_width() or int(490 * self._ui_scale)
+        cols = max(1, min(6, cw // max(120, item_w)))
+        row_h = fontobj.metrics("linespace") + 10
+        rows = (len(ids) + cols - 1) // cols
+        self.class_canvas.configure(height=max(1, rows) * row_h + 6)
         for i, cid in enumerate(ids):
             var = tk.BooleanVar(value=(True if saved is None else cid in saved))
             var.trace_add("write", lambda *a: self._sync_classes())
             cbx = tk.Checkbutton(inner, text=f"{cid}. {names[cid]}", variable=var,
                                  bg=self.panel, fg=self.fg, selectcolor="#22262e",
                                  activebackground=self.panel, activeforeground=self.fg,
-                                 highlightthickness=0, bd=0, font=("Microsoft YaHei UI", 10))
-            cbx.grid(row=i // 4, column=i % 4, padx=10, pady=2, sticky="w")
+                                 highlightthickness=0, bd=0, font=self.f10)
+            cbx.grid(row=i // cols, column=i % cols, padx=10, pady=2, sticky="w")
             self.class_widgets[cid] = var
         inner.update_idletasks()
         self.class_canvas.configure(scrollregion=self.class_canvas.bbox("all"))
@@ -747,6 +894,65 @@ class App:
     def _set_all_classes(self, on):
         for var in self.class_widgets.values():
             var.set(on)
+    def _apply_screen_scale(self):
+        """按软件所在显示器动态自适应（先于_build_ui，否则控件不重排）。
+        初始缩放=1.35×屏高/1080（1080p基准），上限2.2——用户可拖窗口角
+        任意缩放（_on_root_resize防抖重建，内容等比跟随）。窗口初始高度
+        =屏工作区92%。gui_scale.json {"scale":x} 手动覆盖优先"""
+        try:
+            from core.capture import monitor_resolution
+            mon = self.engine.cfg.get("monitor") if hasattr(self.engine, "cfg") else None
+            res = monitor_resolution(mon)
+            if not res:
+                for name, _ in list_monitors():
+                    res = monitor_resolution(name)
+                    if res:
+                        break
+            if not res:
+                return
+            w, h, work_h, dpi = res
+            manual = 0.0
+            try:
+                with open(os.path.join(cfg.APP_DIR, "gui_scale.json"), encoding="utf-8") as f:
+                    manual = float(json.load(f).get("scale", 0))
+            except Exception:
+                pass
+            s = manual if manual > 0.1 else min(2.2, max(1.15, 1.35 * h / 1080.0))
+            self._ui_scale = s
+            self.root.tk.call("tk", "scaling", s)
+            # 窗口初始尺寸：宽=内容自然宽(521px基准@1.0+边框)，高=工作区92%
+            self.root.geometry(f"{int(521 * s + 24)}x{int(work_h * 0.92)}")
+        except Exception:
+            pass
+    def _on_root_resize(self, e):
+        """拖窗口边缘缩放：宽度变化>7%时防抖260ms重建UI，内容等比跟随"""
+        if e.widget is not self.root or e.width < 220:
+            return
+        tgt = e.width / 545.0
+        if abs(tgt - self._ui_scale) / max(self._ui_scale, 0.1) <= 0.07:
+            return
+        if self._rsz_after:
+            try:
+                self.root.after_cancel(self._rsz_after)
+            except Exception:
+                pass
+        self._rsz_after = self.root.after(260, lambda: self._apply_ui_scale(tgt))
+    def _apply_ui_scale(self, s):
+        """应用新缩放：重建全部内容控件（字号/布局/类别列数全部随scale重排）。
+        不反设窗口尺寸——用户拖出来多大就是多大"""
+        self._rsz_after = None
+        s = max(0.8, min(4.0, s))
+        if abs(s - self._ui_scale) <= 0.02:
+            return
+        self._ui_scale = s
+        self.root.tk.call("tk", "scaling", s)
+        self._set_fonts(s)
+        for w in self.body.winfo_children():
+            w.destroy()
+        self.class_built = False
+        self.class_widgets = {}
+        self._build_ui()
+        self._log(f"[界面] 缩放 x{s:.2f}")
     def _apply_root_guard(self):
         """启动时按配置应用主窗口防截屏"""
         try:
@@ -860,8 +1066,19 @@ class App:
         self.engine.update_cfg("trigger_enabled", bool(self.trig_var.get()))
         self.engine.update_cfg("trigger_name", name)
         self.engine.update_cfg("trigger_vk", vk)
+        self._trigger_toggle()
         self._log("[触发] 自动开枪{} · 触发键={}".format(
             "启用" if self.trig_var.get() else "停用", name))
+    def _trigger_toggle(self):
+        """触发关闭时隐藏热键下拉与间隔滑条（开关与参数同模块联动）"""
+        if self.trig_var.get():
+            self.trig_cb.pack(**self.trig_hk_pad)
+            self.ti_lbl.pack(**self.ti_pad)
+            self.ti_scale.pack(side="left", padx=(0, 6))
+        else:
+            self.trig_cb.pack_forget()
+            self.ti_lbl.pack_forget()
+            self.ti_scale.pack_forget()
     def _curve_changed(self):
         on = bool(self.curve_var.get())
         self.engine.update_cfg("curve_enabled", on)
@@ -875,6 +1092,41 @@ class App:
         else:
             self.cu_lbl.pack_forget()
             self.cu_scale.pack_forget()
+    def _snap_changed(self, *a):
+        name = self.snap_hk_var.get()
+        vk = int(cfg.HOTKEY_VK.get(name, 0) or 0)
+        self.engine.update_cfg("snap_enabled", bool(self.snap_var.get()))
+        self.engine.update_cfg("snap_name", name)
+        self.engine.update_cfg("snap_vk", vk)
+        self._snap_toggle()
+        conflict = self.engine.cfg.get("trigger_enabled") and vk == int(
+            self.engine.cfg.get("trigger_vk", 0) or 0)
+        if vk == int(self.engine.cfg.get("vk", 0) or 0) or conflict:
+            self._log("[瞬狙] 警告：瞬狙热键与跟随键/已启用的触发键相同，瞬狙不会生效，请换键")
+        self._log("[瞬狙] {} · 热键={}".format(
+            "启用" if self.snap_var.get() else "停用", name))
+    def _snap_toggle(self):
+        """瞬狙关闭时隐藏热键/间隔/增益/速度参数（开关与参数同模块联动）"""
+        if self.snap_var.get():
+            self.sn_cb.pack(**self.sn_pad)
+            self.sn_lbl.pack(**self.sn_pad2)
+            self.sn_scale.pack(side="left", padx=(0, 6))
+            self.sk_lbl.pack(**self.sk_pad)
+            self.sk_scale.pack(side="left", padx=(0, 6))
+            self.sp_lbl.pack(**self.sp_pad)
+            self.sp_scale.pack(side="left", padx=(0, 6))
+            self.so_lbl.pack(side="left", padx=(0, 6))
+            self.so_scale.pack(side="left", padx=(0, 6))
+        else:
+            self.sn_cb.pack_forget()
+            self.sn_lbl.pack_forget()
+            self.sn_scale.pack_forget()
+            self.sk_lbl.pack_forget()
+            self.sk_scale.pack_forget()
+            self.sp_lbl.pack_forget()
+            self.sp_scale.pack_forget()
+            self.so_lbl.pack_forget()
+            self.so_scale.pack_forget()
     def _prof_refresh(self, *a):
         self.prof_cb.configure(values=cfg.list_profiles())
     def _prof_save(self):
@@ -926,8 +1178,12 @@ class App:
             self.aevk_entry.insert(0, str(int(c.get("aim_enable_vk", 0x77))))
             self.trig_var.set(bool(c.get("trigger_enabled", False)))
             self.trig_hk_var.set(str(c.get("trigger_name", "未设置")))
+            self._trigger_toggle()
             self.curve_var.set(bool(c.get("curve_enabled", True)))
             self._curve_toggle()
+            self.snap_var.set(bool(c.get("snap_enabled", False)))
+            self.snap_hk_var.set(str(c.get("snap_name", "未设置")))
+            self._snap_toggle()
             self.dx_var.set(int(c.get("crosshair_dx", 0)))
             self.dy_var.set(int(c.get("crosshair_dy", 0)))
             size0 = int(c.get("capture_size", 640))

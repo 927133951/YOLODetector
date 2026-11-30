@@ -230,6 +230,17 @@ extern "C" __global__ void bgra_to_rgb_nchw(const uchar4* src, float* dst) {{
     def attach(self, w, h):
         if self._registered and self._w == w and self._h == h:
             return
+        if self._registered and (self._w != w or self._h != h):
+            # 尺寸变更：CUDA侧必须整体重建——内核W/H是编译期硬编码、
+            # LaunchConfig/grid与linear/blob缓冲都按首次attach尺寸分配，
+            # 不重建则预处理产出行错位垃圾（预览正常但推理永远空框）
+            self._unregister()
+            self._stream = None
+            self._linear = None
+            self._blob = None
+            self.blob_ptr = None
+            self._kernel = None
+            self._lc = None
         self._w, self._h = w, h          # 先于_ensure_cuda：缓冲尺寸依赖它
         self._ensure_cuda()
         if self._res:

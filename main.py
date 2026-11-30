@@ -173,6 +173,16 @@ def main():
     except Exception:
         pass
     print("[启动] 系统就绪，点击「开始推理」运行实时检测")
-    root.mainloop()
+    try:
+        root.mainloop()
+    except BaseException:
+        traceback.print_exc()   # 经_Tee写入startup.log
+        os._exit(1)
+    # 解释器退出路径必须硬退出：Py_Finalize收尾时会无视gc.disable()强制做
+    # 一次全量GC，遍历已关闭的WinRT/D3D捕获包装（GC毒对象）=访问违例
+    # （15:20:34实测崩溃：faulthandler栈"Garbage-collecting"，
+    #   python313.dll+0x62cf0；与既往运行期GC遍历崩溃python313.dll+0x15ce2同源）。
+    # on_close已完成设置flush/管线释放，GPU资源由OS在进程退出时统一回收
+    os._exit(0)
 if __name__ == "__main__":
     main()

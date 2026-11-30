@@ -37,6 +37,58 @@ def list_monitors():
     return res or [(r"\\.\DISPLAY1", True)]
 
 
+def monitor_resolution(dev_name=None):
+    """查询指定显示器(dev_name如'\\\\.\\DISPLAY2'，None=最大屏)的显示参数。
+    返回(w,h,work_h,dpi)：物理分辨率、工作区高(扣任务栏)、有效DPI。
+    进程per-monitor v2感知下rcMonitor即物理分辨率。用于GUI自适应缩放。
+    失败返回None"""
+    class MONITORINFOEXW(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD),
+                    ("szDevice", wintypes.WCHAR * 32)]
+    try:
+        user32 = ctypes.windll.user32
+        shcore = ctypes.windll.shcore
+        # 64位HMONITOR句柄必须显式声明argtypes，否则默认c_int截断→查DPI恒失败
+        try:
+            shcore.GetDpiForMonitor.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                                ctypes.POINTER(ctypes.c_uint)]
+        except Exception:
+            pass
+        out = []
+
+        def _cb(hmon, hdc, lprect, lparam):
+            mi = MONITORINFOEXW()
+            mi.cbSize = ctypes.sizeof(mi)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                dpi = 96
+                try:
+                    v = ctypes.c_uint()
+                    ctypes.windll.shcore.GetDpiForMonitor(
+                        hmon, 0, ctypes.byref(v))   # MDT_EFFECTIVE_DPI
+                    dpi = v.value or 96
+                except Exception:
+                    pass
+                out.append((mi.szDevice,
+                            mi.rcMonitor.right - mi.rcMonitor.left,
+                            mi.rcMonitor.bottom - mi.rcMonitor.top,
+                            mi.rcWork.bottom - mi.rcWork.top, dpi))
+            return True
+        CB = WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+                         POINTER(wintypes.RECT), wintypes.LPARAM)
+        user32.EnumDisplayMonitors(None, None, CB(_cb), 0)
+        if not out:
+            return None
+        if dev_name:
+            for m in out:
+                if m[0] == dev_name:
+                    return m[1:]
+            return None
+        return max(out, key=lambda m: m[1] * m[2])[1:]
+    except Exception:
+        return None
+
+
 class ScreenCapture:
     """指定显示器(默认主屏)的偏移中心区域捕获
     capture_method（pipeline模式下）：

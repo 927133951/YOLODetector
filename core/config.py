@@ -73,6 +73,13 @@ DEFAULTS = {
     "deadzone": 2.0,             # 收尾死区(px)：距离小于该值不动
     "curve_enabled": True,       # 曲线平滑：鼠标沿贝塞尔弧线接近目标（拟人轨迹）
     "curve_strength": 0.18,      # 曲线强度：弧线偏离直线的程度(0~0.4)，0=直线
+    "snap_enabled": False,       # 瞬狙辅助：出现目标一步吸附，确认吸上才开一枪
+    "snap_name": "未设置",        # 瞬狙热键名
+    "snap_vk": 0,                # 瞬狙热键VK码
+    "snap_k": 1.0,               # 瞬狙吸附增益K：独立于跟随sens_k，用户可调
+    "snap_speed": 1.0,           # 瞬狙速度：吸附步长占误差比例上限(0.2~1.0)，与K平衡调
+    "snap_offset_y": -0.5,       # 瞬狙瞄点Y：-0.5框顶(爆头线,默认) 0中心 +0.5框底，独立于跟随
+    "snap_interval_ms": 400.0,   # 瞬狙开枪冷却间隔(ms)，0=无间隔
     "trigger_enabled": False,    # 触发辅助（自动开枪）开关
     "trigger_name": "未设置",     # 触发辅助按键名
     "trigger_vk": 0,             # 触发辅助按键VK码

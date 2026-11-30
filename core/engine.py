@@ -69,6 +69,15 @@ def _query_refresh_hz(monitor=None):
     except Exception:
         return 60
 
+def _timer_resolution(boost):
+    """winmm时钟分辨率：Windows默认15.6ms，time.sleep(0.001)实际睡15.6ms——
+    拍频节流全靠sleep，不提升分辨率则快速推理时拍频掉到60fps。
+    timeBeginPeriod(1)=全局时钟1ms精度（与C++版精确休眠等效）"""
+    try:
+        ctypes.windll.winmm.timeBeginPeriod(1) if boost else ctypes.windll.winmm.timeEndPeriod(1)
+    except Exception:
+        pass
+
 class Engine:
     def __init__(self, log_fn=print):
         self.log = log_fn
@@ -160,6 +169,7 @@ class Engine:
                                          pipeline=self.pipeline)
                 self.provider = self.detector.provider
                 self.model_info = {"names": self.detector.names, "family": self.detector.family}
+                self._revalidate_selected_classes(self.detector.names)
                 self._sync_capture_to_model()
                 self.state = "空闲"
                 self.log(f"[推理] 模型就绪：{self.detector.family}，类别：{self._names_str()}")
@@ -193,6 +203,23 @@ class Engine:
             self.cfg["capture_size"] = size
             self._save()
             self.log(f"[捕获] 区域大小已自动匹配模型输入：{size}×{size}")
+    def _revalidate_selected_classes(self, names):
+        """换模型后校验类别筛选：selected_classes持久化的是类别id，换模型后
+        id含义/数量可能完全不同——残留旧id集合会把新模型目标全部过滤掉
+        （现象=预览一直0框）。交集保留，空则重置为全部类别"""
+        sel = self.cfg.get("selected_classes")
+        if sel is None:
+            return
+        valid = set(sel) & set(names.keys())
+        if not valid:
+            self.cfg["selected_classes"] = None
+            self._schedule_save()
+            self.log("[类别] 旧类别筛选与新模型不匹配——已重置为全部类别")
+        elif valid != set(sel):
+            self.cfg["selected_classes"] = valid
+            self._schedule_save()
+            kept = ", ".join(f"{k}.{names[k]}" for k in sorted(valid))
+            self.log(f"[类别] 旧筛选已按新模型类别修正，保留：{kept}")
     def _save(self):
         """快照后写盘：遍历在锁内完成，文件IO在锁外——避免与cfg修改竞态"""
         try:
@@ -235,11 +262,13 @@ class Engine:
         self.model_error = None
         def work():
             try:
-                det = Detector(path, self.cfg["conf"], self.cfg.get("nms_iou", 0.45))
+                det = Detector(path, self.cfg["conf"], self.cfg.get("nms_iou", 0.45),
+                               pipeline=self.pipeline)
                 self.detector = det
                 self.provider = det.provider
                 self.model_info = {"names": det.names, "family": det.family}
                 self.cfg["model_path"] = path
+                self._revalidate_selected_classes(det.names)
                 self._sync_capture_to_model()
                 self.state = "空闲"
                 self.log(f"[推理] 模型已切换：{det.family}，类别：{self._names_str()}")
@@ -286,12 +315,22 @@ class Engine:
         self.state = "运行中"
         self.start_ts = time.perf_counter()
         self.lock_time_total = 0.0
+        if not getattr(self, "_tp_boost", False):
+            _timer_resolution(True)
+            self._tp_boost = True
+        self._auto_fps = 0.0      # 自适应拍频（0=尚未对齐，首个推理帧取用户值）
+        self._infer_ema = 0.0
+        self._ovl = 0
+        self._next_t = 0.0
         self.log("[引擎] 推理已启动，长按热键时启用跟随辅助（AimYolo原生算法：每帧直移目标中心）")
     def stop(self):
         if not self.running:
             return
         self.running = False
         self._cap_closed.wait(timeout=5.0)
+        if getattr(self, "_tp_boost", False):
+            _timer_resolution(False)
+            self._tp_boost = False
         self.state = "空闲"
         self.boxes = []
         self.frame = None
@@ -485,6 +524,18 @@ class Engine:
                       and key_pressed(avk)
                       and self._window_ok()
                       and not self._calibrating)
+            # —— 瞬狙辅助：独立开关+热键。语义=出现目标→一步吸附→
+            #    确认吸上才开一枪（闭环判定防空枪）。优先级高于常规跟随——
+            #    松开瞬狙键回落到跟随。热键与跟随键/已启用的触发键相同则
+            #    瞬狙永不生效（防呆：避免按跟随键误入直满吸附模式）——
+            svk = int(self.cfg.get("snap_vk", 0) or 0)
+            tvk_conflict = (bool(self.cfg.get("trigger_enabled", False))
+                            and svk == int(self.cfg.get("trigger_vk", 0) or 0))
+            snapping = (bool(self.cfg.get("snap_enabled", False)) and bool(svk)
+                        and svk != avk and not tvk_conflict
+                        and key_pressed(svk)
+                        and self._window_ok()
+                        and not self._calibrating)
             if dets:
                 fov = float(self.cfg.get("fov_radius", 0.0) or 0.0)
                 if fov > 0:
@@ -520,11 +571,75 @@ class Engine:
                 ex, ey = bx - w_ / 2.0, by - h_ / 2.0
                 dist = (ex * ex + ey * ey) ** 0.5
                 self.target_err = dist
-                self.lock_flag = aiming and dist < float(self.cfg.get("lock_radius", 15.0))
+                self.lock_flag = (aiming or snapping) \
+                    and dist < float(self.cfg.get("lock_radius", 15.0))
                 self.state = ("跟随已关闭" if not self.aim_enabled
+                              else "瞬狙中" if snapping
                               else "已跟随" if self.lock_flag
                               else "跟随中" if aiming else "搜索目标")
-                if aiming and dist >= float(self.cfg.get("deadzone", 2.0)):
+                if snapping:
+                    # 瞬狙瞄点独立：默认框顶（爆头线），不随跟随「跟随点Y偏移」
+                    off_s = max(-0.5, min(0.5, float(self.cfg.get("snap_offset_y", -0.5))))
+                    ey = (best[1] + (best[3] - best[1]) * (0.5 + off_s)) - h_ / 2.0
+                    dist = (ex * ex + ey * ey) ** 0.5
+                    # 瞬狙：先判定吸上（本帧误差=上一帧移动的闭环结果）开枪。
+                    # 吸附用自适应增益：起步保守试探，正常收敛逐帧加速到
+                    # 「瞬狙速度」上限；过冲翻转则强力减半。移动后用增益换算
+                    # 预估新误差，已进吸上范围且K已被收敛验证→同帧立即开枪
+                    # （省1检测帧≈17ms@60Hz）
+                    k_gain = max(0.1, float(self.cfg.get("snap_k", 1.0) or 1.0))
+                    spd_cap = max(0.2, float(self.cfg.get("snap_speed", 1.0) or 1.0))
+                    cool = max(0.0, float(self.cfg.get("snap_interval_ms", 400.0)) / 1000.0)
+                    now = time.perf_counter()
+                    on_cool = now - getattr(self, "_snap_last", 0.0) < cool
+                    pe_x = getattr(self, "_snap_px", 0.0)
+                    ag = getattr(self, "_snap_ag", 0.4)
+                    if dist > 4.0 and pe_x * ex < -1.0:      # 过冲翻转→减半
+                        ag = max(0.08, ag * 0.45)
+                    elif dist > 20.0 and pe_x * ex > 0.0 and abs(ex) < abs(pe_x):
+                        ag = min(spd_cap, ag * 1.8)          # 正常收敛且尚远→加速
+                    self._snap_ag = ag
+                    self._snap_px = ex
+
+                    def _snap_fire():
+                        self.backend.click_down()
+                        time.sleep(0.02)
+                        self.backend.click_up()
+                    if dist < 12.0:
+                        if not on_cool:
+                            try:
+                                _snap_fire()
+                            except Exception as e:
+                                if now - getattr(self, "_snap_last", 0.0) > 2.0:
+                                    self.log(f"[瞬狙] 点击失败：{e}")
+                            self._snap_last = now
+                        # 吸上保持：不再移动（临界区拉扯是震荡根源之一）
+                    else:
+                        sc = min(ag, spd_cap)
+                        if on_cool:
+                            sc = min(sc, 0.45)   # 开枪后坐跳动期温和吸附
+                        dxm, dym = ex * sc / k_gain, ey * sc / k_gain
+                        if self.cfg.get("invert_y"):
+                            dym = -dym
+                        self._res_x = getattr(self, "_res_x", 0.0) + dxm
+                        self._res_y = getattr(self, "_res_y", 0.0) + dym
+                        sx, sy = int(self._res_x), int(self._res_y)
+                        self._res_x -= sx
+                        self._res_y -= sy
+                        if sx or sy:
+                            self.backend.move(sx, sy)
+                        # 同帧预判：按增益换算移动后新误差，已吸上且K经过收敛
+                        # 验证（增益已达上限=无翻转史）→ 立即开枪不等下一帧
+                        est_x = ex - dxm * k_gain
+                        est_y = ey - dym * k_gain
+                        if (not on_cool and ag >= spd_cap - 0.01
+                                and (est_x * est_x + est_y * est_y) < 144.0):
+                            try:
+                                _snap_fire()
+                            except Exception as e:
+                                self.log(f"[瞬狙] 点击失败：{e}")
+                            self._snap_last = now
+                elif aiming and dist >= float(self.cfg.get("deadzone", 2.0)):
                     # 鼠标速度：1.0=每帧直满；<1.0=每帧朝目标走剩余误差的百分比
                     spd = min(1.0, max(0.05, float(self.cfg.get("aim_speed", 1.0))))
                     # 视角增益K：鼠标移动1px时目标在屏幕上反向移动的像素数
@@ -593,6 +708,10 @@ class Engine:
                 self._curve_t = 0.0    # 曲线进度一并清零，防下次带旧进度斜切
                 self.state = ("跟随已关闭" if not self.aim_enabled
                               else "搜索目标" if aiming else "运行中")
+            if not snapping:   # 瞬狙增益状态只在按住期间保留，松开即重置
+                self._snap_ag = 0.4
+                self._snap_flip = 0
+                self._snap_px = 0.0
             dt = now - self._last_tick
             # 帧率显示=真实画面更新率(新帧率)：重复帧tick不计入
             self.fps = 0.9 * self.fps + 0.1 * (1.0 / max(min(dt, 0.5), 0.001))
@@ -606,11 +725,41 @@ class Engine:
             if self.preview_on and frame is not None:
                 self.frame = frame
                 self.frame_seq += 1
-        # 检测帧率上限（默认240Hz）：仅作为新帧轮询节流——重复帧不推理（复用
-        # 上次结果），实际推理速率=游戏画面更新率（≤刷新率）
-        wait = 1.0 / max(30.0, float(self.cfg.get("detect_fps", 240))) - (time.perf_counter() - t0)
-        if wait > 0:
-            time.sleep(wait)
+        # —— 自适应拍频（移植C++版v179/v194）——
+        # 重复帧不推理无意义，但拍频必须稳定：画面更新后最多1拍即被推理。
+        # GPU被游戏抢占时降拍让路（游戏不掉帧，恢复后自动回满拍）——
+        # 这是3080级满载显卡上"游戏内卡顿吸不住"的解药。
+        user_fps = max(30.0, float(self.cfg.get("detect_fps", 240)))
+        auto = self._auto_fps or user_fps
+        ema = self._infer_ema
+        ema = ms if ema <= 0.0 else ema * 0.9 + ms * 0.1
+        self._infer_ema = ema
+        if ms > 150.0:
+            # 尖峰：游戏场景加载/大图切换抢占GPU——立即降拍30让游戏先跑
+            if auto > 30.0:
+                auto = 30.0
+                self.log(f"[拍频] 单帧{ms:.0f}ms，GPU被游戏抢占，降拍30让路（恢复后自动回满）")
+            self._ovl = 0
+        elif ema > 10.0:
+            self._ovl += 1
+            if self._ovl > 60 and auto > 75.0:   # 连续0.5秒超载才降，偶发尖峰不误触发
+                auto = 75.0
+                self._ovl = 0
+                self.log("[拍频] 推理持续超载，降拍75让路（恢复后自动回满）")
+        else:
+            self._ovl = 0
+            if ema < 5.0 and auto < user_fps:
+                auto = user_fps
+                self.log("[拍频] 负载恢复，回满拍")
+        self._auto_fps = auto
+        # 拍频对齐：绝对时刻累加，落后则重新对齐——防降拍后连跑不睡眠（拍频失效）
+        self._next_t += 1.0 / auto
+        now2 = time.perf_counter()
+        if self._next_t < now2:
+            self._next_t = now2 + 1.0 / auto
+        d = self._next_t - now2
+        if d > 0:
+            time.sleep(d)   # timeBeginPeriod(1)下精度~1ms，无需自旋（自旋持GIL会拖慢控制线程）
 
     def calibrate_sens_k(self, on_done=None):
         """K值自动标定：推理+预览运行中，向右发一次固定200px鼠标位移，
@@ -780,6 +929,9 @@ class Engine:
     def _force_stop(self):
         self.running = False
         self._cap_closed.wait(timeout=3.0)
+        if getattr(self, "_tp_boost", False):
+            _timer_resolution(False)
+            self._tp_boost = False
         self.state = "已停止"
         self.lock_flag = False
         self.log("[热键] 紧急停止已触发")

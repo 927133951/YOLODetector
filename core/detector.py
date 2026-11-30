@@ -12,6 +12,14 @@ import onnxruntime as ort
 from core.config import INPUT_SIZE
 def preload_cuda_dlls():
     """显式预加载NVIDIA运行库DLL，确保CUDA/TensorRT Provider可用"""
+    # 抑制Windows加载器弹窗（"损坏的映像0xc000007b"）：扫描目录里若有
+    # 损坏/半安装的DLL（如pip安装中断的tensorrt_libs），加载失败会弹
+    # 系统级弹窗卡住启动。SetErrorMode让加载器直接失败→下方except跳过
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.SetErrorMode(k32.GetErrorMode() | 0x0001 | 0x8000)
+    except Exception:
+        pass
     bases = [os.path.join(os.path.dirname(sys.executable), "Lib", "site-packages")]
     if getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None):
         bases.insert(0, sys._MEIPASS)  # PyInstaller打包：DLL解压在_internal下
@@ -79,6 +87,41 @@ def _safe_cache_dir():
         SAFE_CACHE_DIR = os.path.join(base, "YOLO_TRT", "trt_cache")
         os.makedirs(SAFE_CACHE_DIR, exist_ok=True)
     return SAFE_CACHE_DIR
+# TRT版本必须与onnxruntime-gpu编译期绑定的TRT大版本匹配：ORT 1.23链接
+# nvinfer_10.dll（TRT 10.x），pip装到TRT 11.x只有nvinfer_11.dll→EP静默回退CUDA。
+# 版本约束防止自愈链装到不兼容的新大版本
+TRT_DEPS = ["onnxruntime-gpu", "tensorrt-cu12>=10.9,<11", "nvidia-cudnn-cu12",
+            "nvidia-cublas-cu12", "nvidia-cuda-runtime-cu12"]
+
+def _clear_trt_cache(cache_dir):
+    """清TRT引擎/耗时缓存——缓存损坏或按其他显卡架构编译是最常见失败原因"""
+    import glob as _g
+    n = 0
+    for pat in ("*.engine", "*.trt", "*.cache", "*.timing"):
+        for f in _g.glob(os.path.join(cache_dir, pat)):
+            try:
+                os.remove(f)
+                n += 1
+            except OSError:
+                pass
+    return n
+
+def _auto_install_trt_deps():
+    """源码运行：pip自动补装TRT依赖链。装完需重启软件生效（DLL在进程启动时加载）"""
+    import subprocess
+    print("[推理] 自动安装TensorRT依赖: " + ", ".join(TRT_DEPS), flush=True)
+    try:
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade"] + TRT_DEPS,
+                           capture_output=True, text=True, timeout=900)
+        if r.returncode == 0:
+            print("[推理] 依赖安装完成，请重启软件以启用TensorRT", flush=True)
+            return True
+        print(f"[推理] 依赖安装失败: {(r.stderr or '')[-300:]}", flush=True)
+        return False
+    except Exception as e:
+        print(f"[推理] 依赖自动安装异常: {e}", flush=True)
+        return False
+
 class Detector:
     """推理器：自动适配各版本输出结构，返回 [x1,y1,x2,y2,置信度,类别id]（区域坐标）
     pipeline传入时：GPU直通零拷贝推理（NVRTC预处理+TRT FP16外部指针IOBinding）"""
@@ -99,25 +142,46 @@ class Detector:
         self.sess = None
         did = pipeline.cuda_ordinal if pipeline is not None else 0
         if "TensorrtExecutionProvider" in avail:
-            print("[推理] 尝试TensorRT FP16，首次编译引擎可能需要1-3分钟", flush=True)
+            # TRT自愈链：初始化失败→清引擎缓存重试(损坏/跨显卡缓存最常见)→
+            # 源码运行时自动pip补装依赖→仍失败才回退CUDA并给出明确指引。
+            # 打包版依赖内置，失败=驱动/硬件问题，指引用户而不是盲目安装
             trt_opts = {"trt_fp16_enable": "True",
                         "trt_engine_cache_enable": "True",
                         "trt_engine_cache_path": cache_dir,
                         "trt_timing_cache_enable": "True",
                         "trt_timing_cache_path": cache_dir,
                         "device_id": str(did)}
-            try:
-                self.sess = ort.InferenceSession(model_path, self.so,
-                                                 providers=[("TensorrtExecutionProvider", trt_opts),
-                                                            ("CUDAExecutionProvider",
-                                                             {"do_copy_in_default_stream": "1",
-                                                              "device_id": str(did)}),
-                                                            "CPUExecutionProvider"])
-                if self.sess.get_providers()[0] != "TensorrtExecutionProvider":
-                    raise RuntimeError(f"TRT未生效，实际: {self.sess.get_providers()[0]}")
-            except Exception as e:
-                print(f"[推理] TensorRT初始化失败({e})，回退CUDA", flush=True)
-                self.sess = None
+            last_err = None
+            for step in ("init", "cache", "deps"):
+                if step == "cache":
+                    n = _clear_trt_cache(cache_dir)
+                    print(f"[推理] TRT失败，已清{n}个引擎缓存文件重试...", flush=True)
+                elif step == "deps":
+                    if getattr(sys, "frozen", False):
+                        break   # 打包版依赖内置，装依赖无意义→直接走指引
+                    if not _auto_install_trt_deps():
+                        break
+                    break   # 新依赖需重启进程加载；本次先用CUDA保底
+                try:
+                    print("[推理] 尝试TensorRT FP16，首次编译引擎可能需要1-3分钟", flush=True)
+                    self.sess = ort.InferenceSession(model_path, self.so,
+                                                     providers=[("TensorrtExecutionProvider", trt_opts),
+                                                                ("CUDAExecutionProvider",
+                                                                 {"do_copy_in_default_stream": "1",
+                                                                  "device_id": str(did)}),
+                                                                "CPUExecutionProvider"])
+                    if self.sess.get_providers()[0] != "TensorrtExecutionProvider":
+                        raise RuntimeError(f"TRT未生效，实际: {self.sess.get_providers()[0]}")
+                    break
+                except Exception as e:
+                    last_err = e
+                    self.sess = None
+            if self.sess is None:
+                print(f"[推理] TensorRT不可用({last_err})", flush=True)
+                print("[推理] 常见原因：①NVIDIA驱动过旧→请更新到最新Game Ready驱动 "
+                      "②显存被游戏占满→换416小模型或关闭其他程序 ③显卡不支持 "
+                      "——已回退CUDA继续运行，软件可用仅速度略降；修复环境后"
+                      "重启软件自动切回TensorRT", flush=True)
         if self.sess is None:
             cuda_opts = {"cudnn_conv_algo_search": "EXHAUSTIVE", "do_copy_in_default_stream": "1",
                          "device_id": str(did)}
@@ -145,7 +209,7 @@ class Detector:
         meta = self.sess.get_modelmeta().custom_metadata_map
         self.names = parse_names(meta.get("names")) or {}
         e2e_meta = str(meta.get("end2end", "")).lower() == "true"
-        dummy = np.zeros((1, 3, INPUT_SIZE, INPUT_SIZE), np.float32)
+        dummy = np.zeros((1, 3, self.input_size, self.input_size), np.float32)
         out = self.sess.run(None, {self.inp_name: dummy})[0]
         self.layout = self._detect_layout(out.shape, e2e_meta)
         if self.layout == "e2e" and not self.names:
@@ -158,7 +222,7 @@ class Detector:
                "CUDAExecutionProvider": "GPU (CUDA)", "CPUExecutionProvider": "CPU"}.get(self.provider, self.provider)
         print(f"[推理] 模型加载完成：{self.family}，类别数 {len(self.names)}，设备 {dev}", flush=True)
         # 复用预处理缓冲：避免每帧分配/拷贝（三通道strided直填一次完成BGR→RGB+转置+float32）
-        self._blob = np.empty((1, 3, INPUT_SIZE, INPUT_SIZE), np.float32)
+        self._blob = np.empty((1, 3, self.input_size, self.input_size), np.float32)
     def _detect_layout(self, shape, e2e_meta):
         if len(shape) == 3:
             _, a, b = shape
@@ -175,23 +239,24 @@ class Detector:
         return "e2e"
     def infer(self, bgr):
         t0 = time.perf_counter()
+        isz = self.input_size
         ih, iw = bgr.shape[:2]
-        if ih == iw and iw <= INPUT_SIZE:
+        if ih == iw and iw <= isz:
             # 方形且不大于模型输入：原尺度居中贴装+灰边补齐，禁止拉伸放大——
             # 放大(如448→640放大1.43倍)会让目标尺寸偏离训练分布，
             # 导致漏检真目标、枪械viewmodel被误检成敌人（框"偏移"到枪上）
-            if iw < INPUT_SIZE:
-                px = py = (INPUT_SIZE - iw) // 2
-                canvas = np.full((INPUT_SIZE, INPUT_SIZE, 3), 114, np.uint8)
+            if iw < isz:
+                px = py = (isz - iw) // 2
+                canvas = np.full((isz, isz, 3), 114, np.uint8)
                 canvas[py:py + ih, px:px + iw] = bgr
                 bgr = canvas
             else:
                 px = py = 0
             r = 1.0
         else:
-            padded, px, py, r = letterbox(bgr)
+            padded, px, py, r = letterbox(bgr, isz)
             bgr = padded
-        if bgr.shape[0] == bgr.shape[1] == INPUT_SIZE:
+        if bgr.shape[0] == bgr.shape[1] == isz:
             # 复用缓冲直填：三通道strided拷贝一步完成BGR→RGB+HWC→CHW+float32缩放，
             # 无cvtColor、无中间分配——比blobFromImage/视图链省约1-2ms/帧
             b = self._blob[0]
@@ -201,7 +266,7 @@ class Detector:
             b *= np.float32(1.0 / 255.0)
             blob = self._blob
         else:
-            blob = cv2.dnn.blobFromImage(bgr, 1.0 / 255.0, (INPUT_SIZE, INPUT_SIZE), swapRB=True, crop=False)
+            blob = cv2.dnn.blobFromImage(bgr, 1.0 / 255.0, (isz, isz), swapRB=True, crop=False)
         out = self.sess.run([self._out_name], {self.inp_name: blob})[0]
         dets = []
         if out.ndim == 3:
@@ -214,19 +279,28 @@ class Detector:
                 dets = self._decode_v5(rows, iw, ih, px, py, r)
         return dets, (time.perf_counter() - t0) * 1000
     def _setup_gpu_io(self, pipeline):
-        """IOBinding绑定零拷贝blob显存指针（指针持久，只需绑定一次）。
-        P1a/P1b已验证：TRT FP16外部指针输入与常规路径输出逐位一致"""
+        """IOBinding绑定零拷贝blob显存指针。
+        P1a/P1b已验证：TRT FP16外部指针输入与常规路径输出逐位一致。
+        ORT Python包装签名(name, device_type:str, device_id:int, element_type,
+        shape, buffer_ptr)——内部自建OrtDevice，不能直接传OrtDevice对象"""
+        if pipeline.blob_ptr is None:
+            raise RuntimeError("GPU管线blob未初始化（捕获纹理尚未注册），无法绑定推理输入")
         self._io = self.sess.io_binding()
         self._io.bind_input(self.inp_name, "cuda", pipeline.cuda_ordinal,
-                            np.float32, [1, 3, INPUT_SIZE, INPUT_SIZE],
+                            np.float32,
+                            [1, 3, self.input_size, self.input_size],
                             pipeline.blob_ptr)
         self._io.bind_output(self._out_name)   # CPU输出：推理引擎内部完成D2H
+        self._bound_ptr = pipeline.blob_ptr    # 管线尺寸重建会换blob，需检测重绑
         self._gpu_io_ready = True
     def infer_gpu(self, pipeline):
         """零拷贝推理：管线纹理 -> NVRTC预处理(blob显存) -> TRT IOBinding -> 解码
         仅在画面更新(新帧)时调用——重复帧由引擎直接复用上次结果，不再进本函数"""
         t0 = time.perf_counter()
-        if not getattr(self, "_gpu_io_ready", False):
+        if not getattr(self, "_gpu_io_ready", False) or \
+                getattr(self, "_bound_ptr", None) != pipeline.blob_ptr:
+            # blob_ptr变化=管线按新捕获尺寸重建过（换模型/尺寸切换）——
+            # 旧绑定指向已释放缓冲，必须重绑，否则推理读到垃圾/悬空指针
             self._setup_gpu_io(pipeline)
         seg = self.seg
         ts = time.perf_counter()
@@ -246,7 +320,7 @@ class Detector:
         dets = []
         if out.ndim == 3:
             rows = out[0]
-            px, py, r = 0, 0, iw / INPUT_SIZE
+            px, py, r = 0, 0, iw / self.input_size
             if self.layout == "e2e":
                 dets = self._decode_e2e(rows, iw, ih, px, py, r)
             elif self.layout == "v8":
