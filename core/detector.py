@@ -33,8 +33,12 @@ def preload_cuda_dlls():
             continue
         try:
             os.add_dll_directory(d)
-            os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
-        except OSError:
+            cur = os.environ.get("PATH", "")
+            # 前置去重：每次加载模型都进到这里，无去重则PATH无限膨胀——
+            # 多次切换模型后超32767上限→os.environ赋值ValueError→模型加载失败
+            if d.lower() not in [x.lower().rstrip("\\/") for x in cur.split(os.pathsep)]:
+                os.environ["PATH"] = d + os.pathsep + cur
+        except (OSError, ValueError):
             pass
         for dll in glob.glob(os.path.join(d, "*.dll")):
             try:
@@ -89,8 +93,11 @@ def _safe_cache_dir():
     return SAFE_CACHE_DIR
 # TRT版本必须与onnxruntime-gpu编译期绑定的TRT大版本匹配：ORT 1.23链接
 # nvinfer_10.dll（TRT 10.x），pip装到TRT 11.x只有nvinfer_11.dll→EP静默回退CUDA。
-# 版本约束防止自愈链装到不兼容的新大版本
-TRT_DEPS = ["onnxruntime-gpu", "tensorrt-cu12>=10.9,<11", "nvidia-cudnn-cu12",
+# 版本约束防止自愈链装到不兼容的新大版本。
+# 严禁把onnxruntime-gpu放进补装列表：pip --upgrade会把它升到链接CUDA13的新版，
+# 与nvidia-*-cu12依赖链断裂→CUDA/TRT provider DLL全部加载失败→软件彻底不可用
+# （实测：一次临时TRT失败触发升级到1.32.0→cublas64_13.dll缺失，环境报废需手动回滚）
+TRT_DEPS = ["tensorrt-cu12>=10.9,<11", "nvidia-cudnn-cu12",
             "nvidia-cublas-cu12", "nvidia-cuda-runtime-cu12"]
 
 def _clear_trt_cache(cache_dir):
@@ -106,32 +113,55 @@ def _clear_trt_cache(cache_dir):
                 pass
     return n
 
-def _auto_install_trt_deps():
-    """源码运行：pip自动补装TRT依赖链。装完需重启软件生效（DLL在进程启动时加载）"""
+def _notify(progress, msg):
+    """加载进度通知：有回调走回调（GUI日志面板），无回调仅控制台输出"""
+    if progress:
+        try:
+            progress(msg)
+        except Exception:
+            pass
+    else:
+        print(msg, flush=True)
+
+def _auto_install_trt_deps(progress=None):
+    """源码运行：pip自动补装TRT依赖链（仅nvidia/tensorrt wheels）。
+    装完需重启软件生效（DLL在进程启动时加载）"""
     import subprocess
-    print("[推理] 自动安装TensorRT依赖: " + ", ".join(TRT_DEPS), flush=True)
+    try:
+        import onnxruntime  # noqa: F401
+    except ImportError:
+        _notify(progress, "[推理] onnxruntime-gpu未安装——请手动执行: pip install onnxruntime-gpu==1.23.2"
+                          "（自动补装被禁止，防版本升级破坏依赖链）")
+        return False
+    _notify(progress, "[推理] 自动安装TensorRT依赖（pip最长15分钟，请勿关闭软件）: " + ", ".join(TRT_DEPS))
     try:
         r = subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade"] + TRT_DEPS,
                            capture_output=True, text=True, timeout=900)
         if r.returncode == 0:
-            print("[推理] 依赖安装完成，请重启软件以启用TensorRT", flush=True)
+            _notify(progress, "[推理] 依赖安装完成，请重启软件以启用TensorRT")
             return True
-        print(f"[推理] 依赖安装失败: {(r.stderr or '')[-300:]}", flush=True)
+        _notify(progress, f"[推理] 依赖安装失败: {(r.stderr or '')[-300:]}")
         return False
     except Exception as e:
-        print(f"[推理] 依赖自动安装异常: {e}", flush=True)
+        _notify(progress, f"[推理] 依赖自动安装异常: {e}")
         return False
 
 class Detector:
     """推理器：自动适配各版本输出结构，返回 [x1,y1,x2,y2,置信度,类别id]（区域坐标）
     pipeline传入时：GPU直通零拷贝推理（NVRTC预处理+TRT FP16外部指针IOBinding）"""
-    def __init__(self, model_path, conf=0.45, nms_iou=0.45, pipeline=None):
+    def __init__(self, model_path, conf=0.45, nms_iou=0.45, pipeline=None, progress=None):
         self.conf = conf
         self.nms_iou = nms_iou
         self.pipeline = pipeline
         self.seg = {"stage": 0.0, "run": 0.0, "copy": 0.0, "dec": 0.0}  # 分段耗时EMA(ms)
         self.names = {}
         self.family = "未知"
+        _p = lambda msg: _notify(progress, msg)   # 加载各阶段实时上报（GUI日志可见）
+        # 文件预检必须先于TRT自愈链：路径无效时走自愈链=清掉好的引擎缓存+
+        # pip补装15分钟+最后误报"驱动/显存问题"（实测教训：4个缓存被误删）
+        if not os.path.isfile(model_path):
+            raise FileNotFoundError(f"模型文件不存在: {model_path}")
+        _p("[推理] 预加载CUDA/TensorRT运行库DLL...")
         preload_cuda_dlls()
         self.so = ort.SessionOptions()
         self.so.log_severity_level = 3
@@ -155,15 +185,15 @@ class Detector:
             for step in ("init", "cache", "deps"):
                 if step == "cache":
                     n = _clear_trt_cache(cache_dir)
-                    print(f"[推理] TRT失败，已清{n}个引擎缓存文件重试...", flush=True)
+                    _p(f"[推理] TRT失败，已清{n}个引擎缓存文件重试...")
                 elif step == "deps":
                     if getattr(sys, "frozen", False):
                         break   # 打包版依赖内置，装依赖无意义→直接走指引
-                    if not _auto_install_trt_deps():
+                    if not _auto_install_trt_deps(progress):
                         break
                     break   # 新依赖需重启进程加载；本次先用CUDA保底
                 try:
-                    print("[推理] 尝试TensorRT FP16，首次编译引擎可能需要1-3分钟", flush=True)
+                    _p("[推理] 尝试TensorRT FP16，首次编译引擎可能需要1-3分钟，请耐心等待...")
                     self.sess = ort.InferenceSession(model_path, self.so,
                                                      providers=[("TensorrtExecutionProvider", trt_opts),
                                                                 ("CUDAExecutionProvider",
@@ -177,12 +207,13 @@ class Detector:
                     last_err = e
                     self.sess = None
             if self.sess is None:
-                print(f"[推理] TensorRT不可用({last_err})", flush=True)
-                print("[推理] 常见原因：①NVIDIA驱动过旧→请更新到最新Game Ready驱动 "
-                      "②显存被游戏占满→换416小模型或关闭其他程序 ③显卡不支持 "
-                      "——已回退CUDA继续运行，软件可用仅速度略降；修复环境后"
-                      "重启软件自动切回TensorRT", flush=True)
+                _p(f"[推理] TensorRT不可用({last_err})")
+                _p("[推理] 常见原因：①NVIDIA驱动过旧→请更新到最新Game Ready驱动 "
+                   "②显存被游戏占满→换416小模型或关闭其他程序 ③显卡不支持 "
+                   "——已回退CUDA继续运行，软件可用仅速度略降；修复环境后"
+                   "重启软件自动切回TensorRT")
         if self.sess is None:
+            _p("[推理] 使用CUDA创建推理会话...")
             cuda_opts = {"cudnn_conv_algo_search": "EXHAUSTIVE", "do_copy_in_default_stream": "1",
                          "device_id": str(did)}
             self.sess = ort.InferenceSession(model_path, self.so,
@@ -209,6 +240,7 @@ class Detector:
         meta = self.sess.get_modelmeta().custom_metadata_map
         self.names = parse_names(meta.get("names")) or {}
         e2e_meta = str(meta.get("end2end", "")).lower() == "true"
+        _p("[推理] 会话创建完成，预热推理测试...")
         dummy = np.zeros((1, 3, self.input_size, self.input_size), np.float32)
         out = self.sess.run(None, {self.inp_name: dummy})[0]
         self.layout = self._detect_layout(out.shape, e2e_meta)
@@ -220,7 +252,7 @@ class Detector:
             self.names = {i: f"类别{i}" for i in range(out.shape[2] - 5)}
         dev = {"TensorrtExecutionProvider": "GPU (TensorRT FP16)",
                "CUDAExecutionProvider": "GPU (CUDA)", "CPUExecutionProvider": "CPU"}.get(self.provider, self.provider)
-        print(f"[推理] 模型加载完成：{self.family}，类别数 {len(self.names)}，设备 {dev}", flush=True)
+        _p(f"[推理] 模型加载完成：{self.family}，类别数 {len(self.names)}，设备 {dev}")
         # 复用预处理缓冲：避免每帧分配/拷贝（三通道strided直填一次完成BGR→RGB+转置+float32）
         self._blob = np.empty((1, 3, self.input_size, self.input_size), np.float32)
     def _detect_layout(self, shape, e2e_meta):

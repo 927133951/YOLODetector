@@ -31,8 +31,12 @@ def _prep_dll_dirs():
         if os.path.isdir(d):
             try:
                 os.add_dll_directory(d)
-                os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
-            except OSError:
+                cur = os.environ.get("PATH", "")
+                # 前置去重：Engine每次构造/重载都会走到这里，不去重则PATH无限
+                # 膨胀——多次切换模型后超32767上限→ValueError→进程崩溃
+                if d.lower() not in [x.lower().rstrip("\\/") for x in cur.split(os.pathsep)]:
+                    os.environ["PATH"] = d + os.pathsep + cur
+            except (OSError, ValueError):
                 pass
 
 

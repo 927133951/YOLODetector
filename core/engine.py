@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """主控引擎：GPU捕获-推理线程 + 500Hz控制线程 + win32预览线程 + 状态机(IDLE/TRACKING/LOCKED)"""
 import os
+import sys
 import time
 import ctypes
+import subprocess
 import threading
 import cv2
 import numpy as np
@@ -158,27 +160,122 @@ class Engine:
         # 初始化，若GUI在TRT会话创建期间并发调用EnumDisplayMonitors会触发
         # 0xC0000005原生崩溃（提权实例4次崩溃均复现于此竞态）
         self.monitors = list_monitors()
+        # 模型加载动态反馈：路径/开始时刻供GUI轮询刷新"加载中+已等待秒数"，
+        # stage缓存最新进度消息——长时间加载（TRT首次编译1-3分钟）无反馈会被误认为卡死
+        self.model_loading_path = None
+        self.model_load_ts = 0.0
+        self.model_load_stage = ""
         if self._pipeline_err is None:
+            self.model_loading_path = self.cfg["model_path"]
+            self.model_load_ts = time.perf_counter()
             self._load_model()
         self.log("[初始化] 模型加载线程已启动")
+    def _model_progress(self, msg):
+        """Detector加载进度回调：入GUI日志并缓存最新阶段消息"""
+        self.model_load_stage = msg
+        self.log(msg)
+    @staticmethod
+    def _worker_env():
+        """子进程env：剔除本进程preload前置注入的CUDA/TensorRT DLL目录并全量
+        去重——多次切换模型后PATH超32767上限→Popen直接失败（实测WinError 8）。
+        子进程自行preload_cuda_dlls，无需继承这些目录"""
+        env = dict(os.environ)
+        seen = set()
+        keep = []
+        for p in env.get("PATH", "").split(os.pathsep):
+            if not p:
+                continue
+            pl = p.lower()
+            if "nvidia" in pl or "tensorrt" in pl:
+                continue
+            k = pl.rstrip("\\/")
+            if k in seen:
+                continue
+            seen.add(k)
+            keep.append(p)
+        env["PATH"] = os.pathsep.join(keep)
+        env["PYTHONIOENCODING"] = "utf-8"
+        return env
+    def _ensure_trt_cache(self, path, progress):
+        """TRT引擎缓存子进程预热。实测：主进程创建ORT会话期间持有GIL——命中
+        引擎缓存也冻结Tk主线程约3秒，新模型现场编译1-3分钟=界面整死几分钟，
+        日志/进度条/动态标签全部无法刷新（用户误以为软件卡死）。编译移到子进程
+        （独立GIL+进程隔离）：子进程stdout逐行转发GUI日志，主进程随后创建会话
+        命中缓存仅数秒定格。失败不拦截原路径——Detector自愈链兜底"""
+        try:
+            import onnxruntime as ort
+            if "TensorrtExecutionProvider" not in ort.get_available_providers():
+                return
+        except Exception:
+            return
+        try:
+            from core.detector import _ascii_safe_path
+            safe = _ascii_safe_path(path)   # 与Detector内一致的ASCII副本，保证缓存命中
+        except Exception:
+            safe = path
+        did = self.pipeline.cuda_ordinal if self.pipeline is not None else 0
+        cmd = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            # 必须用engine.py位置推导main.py绝对路径：sys.argv[0]在以任意脚本
+            # 启动时指向该脚本，子进程会把它当主程序再次执行→递归爆进程
+            main_py = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                   "main.py")
+            cmd.append(main_py if os.path.isfile(main_py) else os.path.abspath(sys.argv[0]))
+        cmd += ["--trt-build-worker", "--model", safe, "--device", str(did)]
+        progress("[推理] 先在子进程编译TRT引擎缓存（首次1-3分钟），期间界面可正常操作")
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, encoding="utf-8", errors="replace",
+                                    env=self._worker_env())
+        except Exception as e:
+            progress(f"[推理] 预热子进程启动失败：{e}——直接加载（期间界面可能短暂定格）")
+            return
+        def _kill():
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        killer = threading.Timer(1200.0, _kill)   # 20分钟保险丝：子进程卡死则放弃预热
+        killer.daemon = True
+        killer.start()
+        try:
+            for line in proc.stdout:   # 逐行实时转发子进程进度（EOF=子进程退出）
+                line = (line or "").strip()
+                # 过滤TRT C++ logger的UTF-16宽字符噪音行（每字符间带空格）
+                if not line or (len(line) > 40 and line.count(" ") > len(line) * 0.3):
+                    continue
+                progress(line)
+            rc = proc.wait(timeout=10)
+            if rc == 0:
+                progress("[推理] 引擎缓存就绪，开始加载模型（界面可能短暂定格数秒）")
+            else:
+                progress("[推理] 子进程预热未成功——按原路径加载（自动回退CUDA），界面可能短暂定格")
+        except Exception as e:
+            progress(f"[推理] 预热等待异常：{e}——按原路径加载（界面可能短暂定格）")
+        finally:
+            killer.cancel()
     def _load_model(self):
         def work():
             try:
+                self._ensure_trt_cache(self.cfg["model_path"], self._model_progress)
                 self.detector = Detector(self.cfg["model_path"], self.cfg["conf"],
                                          self.cfg.get("nms_iou", 0.45),
-                                         pipeline=self.pipeline)
+                                         pipeline=self.pipeline, progress=self._model_progress)
                 self.provider = self.detector.provider
                 self.model_info = {"names": self.detector.names, "family": self.detector.family}
                 self._revalidate_selected_classes(self.detector.names)
                 self._sync_capture_to_model()
                 self.state = "空闲"
-                self.log(f"[推理] 模型就绪：{self.detector.family}，类别：{self._names_str()}")
+                el = int(time.perf_counter() - self.model_load_ts)
+                self.log(f"[推理] 模型就绪：{self.detector.family}，类别：{self._names_str()}（加载用时{el}秒）")
             except Exception as e:
                 self.model_error = str(e)
                 self.state = "模型加载失败"
                 self.log(f"[推理] 模型加载失败：{e}")
             finally:
                 self.detector_ready = True
+                self.model_loading_path = None
+                self.model_load_ts = 0.0
                 # GC遍历本应用的原生互操作对象（ORT/TRT会话、CUDA管线、
                 # WinRT/D3D捕获包装）会原生崩溃。实测证据：faulthandler连续
                 # 10+次记录 access violation 发生在GC遍历中
@@ -260,10 +357,14 @@ class Engine:
         self.state = "模型加载中"
         self.detector_ready = False
         self.model_error = None
+        self.model_loading_path = path
+        self.model_load_ts = time.perf_counter()
+        self.model_load_stage = ""
         def work():
             try:
+                self._ensure_trt_cache(path, self._model_progress)
                 det = Detector(path, self.cfg["conf"], self.cfg.get("nms_iou", 0.45),
-                               pipeline=self.pipeline)
+                               pipeline=self.pipeline, progress=self._model_progress)
                 self.detector = det
                 self.provider = det.provider
                 self.model_info = {"names": det.names, "family": det.family}
@@ -271,13 +372,16 @@ class Engine:
                 self._revalidate_selected_classes(det.names)
                 self._sync_capture_to_model()
                 self.state = "空闲"
-                self.log(f"[推理] 模型已切换：{det.family}，类别：{self._names_str()}")
+                el = int(time.perf_counter() - self.model_load_ts)
+                self.log(f"[推理] 模型已切换：{det.family}，类别：{self._names_str()}（加载用时{el}秒）")
             except Exception as e:
                 self.model_error = str(e)
                 self.state = "模型加载失败"
                 self.log(f"[推理] 模型加载失败：{e}")
             finally:
                 self.detector_ready = True
+                self.model_loading_path = None
+                self.model_load_ts = 0.0
                 # 同上：GC永久禁用（遍历原生互操作对象=原生崩溃），不再enable
                 try:
                     import gc

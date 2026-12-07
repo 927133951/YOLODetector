@@ -134,6 +134,8 @@ class App:
         self._rsz_after = None
         self._logq = queue.Queue()
         engine.log = self._log
+        self._pbar_on = False     # 模型加载进度条显示状态（_poll_status驱动）
+        self._pbar_after = None   # 进度条流动动画after句柄
         self._apply_screen_scale()   # 按软件所在显示器分辨率自适应缩放（必须先于_build_ui）
         self._set_fonts(self._ui_scale)   # 生成当前缩放下的字体组（先于_build_ui）
         self._build_style()
@@ -267,6 +269,36 @@ class App:
         if fg:
             kw["fg"] = fg
         self.lbl_model.configure(**kw)
+    def _show_pbar(self, on):
+        """模型加载进度条显隐：贴模型标签正下方（不占grid行），加载时流动"""
+        if on and not self._pbar_on:
+            self._pbar_on = True
+            self._pbar_t0 = time.perf_counter()
+            self.pbar.place(in_=self.lbl_model, relx=0.0, rely=1.0, y=1,
+                            relwidth=1.0, height=4)
+            self._pbar_anim()
+        elif not on and self._pbar_on:
+            self._pbar_on = False
+            self.pbar.place_forget()
+            if self._pbar_after is not None:
+                try:
+                    self.root.after_cancel(self._pbar_after)
+                except Exception:
+                    pass
+                self._pbar_after = None
+    def _pbar_anim(self):
+        """40ms流动光条：暗槽+蓝色亮块从左向右循环扫动（循环宽度略超窗宽防边缘闪断）"""
+        if not self._pbar_on:
+            return
+        c = self.pbar
+        w = max(1, c.winfo_width() or int(480 * self._ui_scale))
+        bar_w = w * 0.28
+        cyc = w + bar_w
+        x = ((time.perf_counter() - self._pbar_t0) * 160 * self._ui_scale) % cyc - bar_w
+        c.delete("all")
+        c.create_rectangle(0, 0, w, 4, fill="#1d222b", outline="")
+        c.create_rectangle(max(0, x), 0, min(w, x + bar_w), 4, fill="#0078d4", outline="")
+        self._pbar_after = self.root.after(40, self._pbar_anim)
     def _build_ui(self):
         pad = {"padx": 14, "pady": 3}
         head = tk.Frame(self.body, bg=self.bg)
@@ -280,6 +312,10 @@ class App:
         self.lbl_model = tk.Label(p1, text="模型：加载中...", bg=self.panel, fg=self.dim,
                                   font=self.f9, anchor="w")
         self.lbl_model.grid(row=0, column=0, columnspan=2, sticky="we", **pad)
+        # 模型加载进度条：Canvas自画流动光条（ttk暗色主题不适配）。
+        # 不占grid空间——place贴在模型标签正下方，加载时显示、完成即隐藏
+        self.pbar = tk.Canvas(p1, height=4, bg=self.panel, highlightthickness=0, bd=0)
+        self._pbar_t0 = 0.0
         self.btn_model = tk.Button(p1, text="⟳ 选择模型", bg="#2a2f3a", fg=self.fg,
                                    activebackground="#3a4150",
                   activeforeground=self.fg, relief="flat", bd=0, cursor="hand2", width=10,
@@ -1331,6 +1367,19 @@ class App:
                 if not self.engine.detector_ready:
                     if str(self.btn_start.cget("state")) != "disabled":
                         self.btn_start.configure(state="disabled", text="模型加载中...")
+                    # 加载期间每200ms动态刷新模型标签：旋转符+已等待秒数，
+                    # TRT首次编译1-3分钟内界面持续"在动"，避免被误认为卡死
+                    p = getattr(self.engine, "model_loading_path", None)
+                    if p:
+                        ts = self.engine.model_load_ts or time.perf_counter()
+                        el = int(time.perf_counter() - ts)
+                        spin = "/—\\|"[int(time.perf_counter() * 4) % 4]
+                        self._set_model_label(
+                            f"{spin} 加载中：{os.path.basename(p)}，已等待{el}秒"
+                            f"（TensorRT首次编译需1-3分钟，请耐心等待）", self.dim)
+                        self._show_pbar(True)
+                    else:
+                        self._show_pbar(False)
                 elif str(self.btn_start.cget("state")) == "disabled":
                     self.btn_start.configure(state="normal", text="▶ 开始推理",
                                              bg="#0078d4", activebackground="#1084e8")

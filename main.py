@@ -6,6 +6,12 @@ import ctypes
 import traceback
 import threading
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# TRT引擎预热子进程入口：主进程创建ORT会话持GIL冻结界面（实测命中缓存也冻结
+# 主线程3秒，新模型现场编译1-3分钟）——引擎编译在本子进程进行，主进程UI流畅。
+# 拦截必须先于main()（单实例互斥体/UAC提权都在main里，预热子进程不能受其约束）
+if "--trt-build-worker" in sys.argv:
+    from core.trt_build_worker import run_worker
+    sys.exit(run_worker(sys.argv[1:]))
 def _setup_frozen_logging():
     """打包版无控制台：stdout/stderr 同步写入 exe旁logs/startup.log，
     便于在其他设备上排查启动/运行问题（源码模式不启用）"""
