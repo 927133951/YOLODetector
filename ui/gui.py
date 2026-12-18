@@ -66,10 +66,11 @@ class ToolTip:
 PARAM_TIPS = {
     "nms_iou": "NMS IoU：重叠检测框的去重阈值。\n"
                "同一目标出现双重框→调低(0.4)；目标密集互相遮挡漏检→调高(0.5)。",
-    "detect_fps": "检测帧率上限(60~240)：只对'画面更新'做推理，重复画面自动跳过，\n"
-                  "GPU占用≈游戏实际帧率×单帧耗时，一般保持240即可。\n"
-                  "状态栏'帧率'=画面真实更新率(上限=显示器刷新率)。\n"
-                  "若明显低于刷新率：游戏画质/录制软件/NVIDIA滤镜在抢GPU，先排查它们。",
+    "detect_fps": "检测帧率(60~240)：按设定值全速推理，不随屏幕刷新率降速。\n"
+                  "设多少实际推理速率就是多少；GPU占用≈帧率×单帧耗时，\n"
+                  "设得越高占用越高，显卡吃不住时游戏会掉帧，按画质表现取平衡。\n"
+                  "状态栏'帧率'=实际推理速率，明显低于设定值=单帧耗时超预算\n"
+                  "（调低帧率或减小捕获尺寸/换更快模型）。",
     "fov_radius": "跟随范围(FOV)：以准星为中心的圆形区域，仅范围内的目标可选。\n"
                   "0=不限（全检测区域都可跟随）。混战中被远处目标带偏→调小(80~150)。",
     "lock_radius": "跟随判定(px)：目标与准星距离小于该值时状态显示'已跟随(LOCKED)'。\n"
@@ -416,6 +417,22 @@ class App:
         self.mon_cb.pack(side="left")
         self._tip(self.mon_cb, TIP_MON)
         self.mon_cb.bind("<<ComboboxSelected>>", self._monitor_changed)
+        sc_lbl = tk.Label(cf, text="FOV倍率", bg=self.panel, fg=self.dim,
+                          font=self.f9)
+        sc_lbl.pack(side="left", padx=(14, 4))
+        self._tip(sc_lbl, "FOV倍率：捕获区域=模型输入×倍率（GPU双线性缩放到\n"
+                          "模型输入推理）。1.0=与旧版一致；>1视野更大、目标更小\n"
+                          "（偏离训练尺度的精度自行权衡）。运行中切换自动重建，无需重启。")
+        self.cap_scale_var = tk.StringVar(
+            value=f"{float(self.engine.cfg.get('capture_scale', 1.0)):.1f}x")
+        self.cap_scale_cb = ttk.Combobox(cf, textvariable=self.cap_scale_var,
+                                         values=["1.0x", "1.5x", "2.0x", "3.0x", "4.0x"],
+                                         state="readonly", width=6, font=self.f9)
+        self.cap_scale_cb.pack(side="left")
+        self._tip(self.cap_scale_cb, "FOV倍率：捕获区域=模型输入×倍率（GPU双线性\n"
+                                     "缩放到模型输入推理）。1.0=与旧版一致；\n"
+                                     ">1视野更大、目标更小。运行中切换自动重建。")
+        self.cap_scale_cb.bind("<<ComboboxSelected>>", self._capture_scale_changed)
         off_lbl = tk.Label(cf, text="准星偏移", bg=self.panel, fg=self.dim,
                            font=self.f9)
         off_lbl.pack(side="left", padx=(14, 0))
@@ -580,7 +597,7 @@ class App:
         tk.Label(wf, text="仅游戏窗口生效（标题包含关键字），留空=全局", bg=self.panel, fg=self.dim,
                  font=self.f9).pack(side="left", padx=(10, 0))
         params = (
-            ("NMS IoU", "nms_iou", 0.3, 0.7, 0.05, 0), ("检测帧率上限", "detect_fps", 60.0, 240.0, 10.0, 1),
+            ("NMS IoU", "nms_iou", 0.3, 0.7, 0.05, 0), ("检测帧率", "detect_fps", 60.0, 240.0, 10.0, 1),
             ("跟随范围(px)", "fov_radius", 0.0, 300.0, 5.0, 0), ("跟随判定(px)", "lock_radius", 5.0, 40.0, 1.0, 1),
             ("跟随点Y偏移", "aim_offset_y", -0.5, 0.5, 0.05, 0), ("鼠标速度", "aim_speed", 0.1, 1.0, 0.05, 1),
             ("收尾死区(px)", "deadzone", 1.0, 6.0, 0.5, 0),
@@ -620,6 +637,19 @@ class App:
         self._tip(self.cu_scale, PARAM_TIPS["curve_strength"])
         self._param_vars["curve_strength"] = self.cu_var
         self._curve_toggle()
+        # —— 速度预测补偿：速度EMA外推抵消捕获→推理→移动的端到端延迟 ——
+        prf = tk.Frame(p4, bg=self.panel)
+        prf.grid(row=10, column=0, columnspan=4, sticky="w", padx=14, pady=2)
+        self.aim_pred_var = tk.BooleanVar(value=bool(self.engine.cfg.get("aim_predict", True)))
+        pk = tk.Checkbutton(prf, text="速度预测补偿", variable=self.aim_pred_var,
+                            bg=self.panel, fg=self.fg, selectcolor="#22262e",
+                            activebackground=self.panel, activeforeground=self.fg,
+                            highlightthickness=0, bd=0, font=self.f9,
+                            command=self._aim_predict_changed)
+        pk.pack(side="left")
+        self._tip(pk, "速度预测补偿：按目标速度外推「1帧间隔+推理耗时」的位移，\n"
+                      "高速横移目标不再滞后。目标急停/急转时可能轻微过冲，\n"
+                      "关闭=纯跟随当前帧位置。")
         # —— 瞬狙辅助：开关+热键+间隔+增益K同模块，关闭时隐藏参数 ——
         snf = tk.Frame(p4, bg=self.panel)
         snf.grid(row=12, column=0, columnspan=4, sticky="w", padx=14, pady=2)
@@ -1188,6 +1218,21 @@ class App:
         else:
             self.cu_lbl.pack_forget()
             self.cu_scale.pack_forget()
+    def _aim_predict_changed(self):
+        on = bool(self.aim_pred_var.get())
+        self.engine.update_cfg("aim_predict", on)
+        self._log("[跟随] 速度预测补偿{}".format("开启" if on else "关闭"))
+    def _capture_scale_changed(self, *a):
+        try:
+            v = float(self.cap_scale_var.get().rstrip("x"))
+        except (ValueError, AttributeError):
+            return
+        self.engine.update_cfg("capture_scale", v)
+        # update_cfg内部已按scale重算capture_size：读回真实区域刷新标签
+        size0 = int(self.engine.cfg.get("capture_size", 640))
+        self.capsize_var.set(str(size0))
+        self.cap_text.set(f"屏幕中心 {size0}×{size0}")
+        self._log(f"[捕获] FOV倍率={v:.1f}，区域={size0}×{size0}")
     def _snap_changed(self, *a):
         name = self.snap_hk_var.get()
         vk = int(cfg.HOTKEY_VK.get(name, 0) or 0)
@@ -1280,6 +1325,8 @@ class App:
             self.snap_var.set(bool(c.get("snap_enabled", False)))
             self.snap_hk_var.set(str(c.get("snap_name", "未设置")))
             self._snap_toggle()
+            self.aim_pred_var.set(bool(c.get("aim_predict", True)))
+            self.cap_scale_var.set(f"{float(c.get('capture_scale', 1.0)):.1f}x")
             self.dx_var.set(int(c.get("crosshair_dx", 0)))
             self.dy_var.set(int(c.get("crosshair_dy", 0)))
             size0 = int(c.get("capture_size", 640))
@@ -1395,11 +1442,12 @@ class App:
             self.status_vars["状态"].set(s["state"] + (" ✓已跟随" if s["locked"] else ""))
             self.status_vars["设备"].set(dev)
             self.status_vars["帧率"].set(
-                f"{s['fps']:.0f} FPS (上限{s['refresh_hz']}Hz)" if s["fps"] > 0 else "-")
+                f"{s['fps']:.0f} FPS" if s["fps"] > 0 else "-")
             self.status_vars["耗时"].set(f"{s['infer_ms']:.1f} ms" if s["infer_ms"] > 0 else "-")
-            # 异常醒目：运行中帧率<60 或 单帧耗时>10ms 标红
+            # 异常醒目：运行中实际帧率不足设定值一半，或 单帧耗时>10ms 标红
             run = self.engine.running
-            self._status_color("帧率", run and 0 < s["fps"] < 60)
+            set_fps = max(30.0, float(self.engine.cfg.get("detect_fps", 240)))
+            self._status_color("帧率", run and 0 < s["fps"] < set_fps * 0.5)
             self._status_color("耗时", run and s["infer_ms"] > 10.0)
             self.status_vars["检测"].set(str(s["num_dets"]) if self.engine.running else "-")
             self.status_vars["捕获"].set(s["capture_mode"])

@@ -4,6 +4,7 @@ import os
 import sys
 import time
 import ctypes
+import queue
 import subprocess
 import threading
 import cv2
@@ -13,64 +14,9 @@ from core.config import (MODEL_PATH, LOGITECH_DLL, DEFAULTS, load_settings,
 from core.capture import ScreenCapture, list_monitors
 from core import capture_guard
 from core.detector import Detector
+from core.tracker import TargetTracker
 from core.mouse_backend import (SendInputBackend, LogitechBackend,
                                 key_pressed, foreground_title)
-def _query_refresh_hz(monitor=None):
-    """查询指定显示器刷新率（monitor如'\\\\.\\DISPLAY2'，None=主显示器）。
-    旧实现用GetDC(0)只查主屏——游戏跑在副屏时上限显示错误（如副屏120Hz显示成主屏60Hz）"""
-    try:
-        import ctypes
-        from ctypes import wintypes
-        user32 = ctypes.windll.user32
-
-        class DEVMODEW(ctypes.Structure):
-            # 必须定义完整结构：EnumDisplaySettingsW 会写满整个DEVMODE，
-            # 缺字段=越界写栈内存 → 偶发0xC0000005闪退（已实测踩坑）
-            _fields_ = [("dmDeviceName", wintypes.WCHAR * 32),
-                        ("dmSpecVersion", wintypes.WORD), ("dmDriverVersion", wintypes.WORD),
-                        ("dmSize", wintypes.WORD), ("dmDriverExtra", wintypes.WORD),
-                        ("dmFields", wintypes.DWORD),
-                        ("dmPositionX", wintypes.LONG), ("dmPositionY", wintypes.LONG),
-                        ("dmDisplayOrientation", wintypes.DWORD),
-                        ("dmDisplayFixedOutput", wintypes.DWORD),
-                        ("dmColorShort", wintypes.SHORT), ("dmBitsPerPel", wintypes.SHORT),
-                        ("dmPelsWidth", wintypes.DWORD), ("dmPelsHeight", wintypes.DWORD),
-                        ("dmDisplayFlags", wintypes.DWORD), ("dmDisplayFrequency", wintypes.DWORD),
-                        ("dmICMMethod", wintypes.DWORD), ("dmICMIntent", wintypes.DWORD),
-                        ("dmMediaType", wintypes.DWORD), ("dmDitherType", wintypes.DWORD),
-                        ("dmReserved1", wintypes.DWORD), ("dmReserved2", wintypes.DWORD),
-                        ("dmPanningWidth", wintypes.DWORD), ("dmPanningHeight", wintypes.DWORD)]
-
-        class DISPLAY_DEVICEW(ctypes.Structure):
-            _fields_ = [("cb", wintypes.DWORD), ("DeviceName", wintypes.WCHAR * 32),
-                        ("DeviceString", wintypes.WCHAR * 128), ("StateFlags", wintypes.DWORD),
-                        ("DeviceID", wintypes.WCHAR * 128), ("DeviceKey", wintypes.WCHAR * 128)]
-
-        def _freq(dev_name):
-            dm = DEVMODEW()
-            dm.dmSize = ctypes.sizeof(DEVMODEW)
-            # ENUM_CURRENT_SETTINGS = -1
-            if user32.EnumDisplaySettingsW(dev_name, -1, ctypes.byref(dm)):
-                hz = int(dm.dmDisplayFrequency)
-                return hz if hz > 1 else 0
-            return 0
-
-        if monitor:
-            for i in range(16):
-                dd = DISPLAY_DEVICEW()
-                dd.cb = ctypes.sizeof(DISPLAY_DEVICEW)
-                if not user32.EnumDisplayDevicesW(None, i, ctypes.byref(dd), 0):
-                    break
-                if dd.DeviceName == monitor:
-                    hz = _freq(dd.DeviceName)
-                    if hz:
-                        return hz
-                    break
-        hz = _freq(None)   # 回退：主显示器
-        return hz if hz > 1 else 60
-    except Exception:
-        return 60
-
 def _timer_resolution(boost):
     """winmm时钟分辨率：Windows默认15.6ms，time.sleep(0.001)实际睡15.6ms——
     拍频节流全靠sleep，不提升分辨率则快速推理时拍频掉到60fps。
@@ -116,6 +62,10 @@ class Engine:
         self._exit = threading.Event()
         self._cap_closed = threading.Event()
         self._cap_closed.set()
+        # 开枪点击异步执行器：click_down→20ms→click_up在专用线程完成，
+        # 检测帧循环只投递不等待（旧实现瞬狙开枪在检测线程sleep(0.02)，
+        # 240Hz目标下每枪丢4-5帧）
+        self._click_q = queue.Queue()
         # GPU直通零拷贝管线：必须先于ORT/TRT激活主上下文完成D3D-CUDA关联
         # 失败策略（用户决策）：直接报错拒绝启动，绝不回退CPU
         from core.gpu_pipeline import GPUPipeline
@@ -129,6 +79,7 @@ class Engine:
             self.pipeline = None
             self._pipeline_err = str(e)
             self.log(f"[GPU] 管线初始化失败：{e}")
+        threading.Thread(target=self._click_worker, daemon=True).start()
         threading.Thread(target=self._capture_worker, daemon=True).start()
         threading.Thread(target=self._control_worker, daemon=True).start()
         self.log("[初始化] 工作线程已启动")
@@ -136,11 +87,13 @@ class Engine:
             self.state = "GPU管线初始化失败"
         else:
             self.state = "模型加载中"
-        self.fps = 0.0
+        self.fps = 0.0           # 状态栏"帧率"：实际推理速率（每个tick都真实推理）
+        self._nfps = 0.0         # 新帧到达率（画面更新率，目标预测补偿用）
+        self._last_nframe = 0.0
         self._last_tick = time.perf_counter()
         self.infer_ms = 0.0
         self.num_dets = 0
-        self._last_dets = []     # 最近一次新帧的检测结果（重复帧纹理未变=同输出，复用）
+        self._tracker = TargetTracker()   # 目标连续性/速度预测（core/tracker.py，可独立单测）
         self._last_ms = 0.0
         self.target_err = 0.0
         self.lock_flag = False
@@ -152,10 +105,6 @@ class Engine:
         self._cap = None
         self.lock_time_total = 0.0
         self.start_ts = 0.0
-        # 刷新率只在单线程阶段查询一次并缓存——TRT加载期间并发调用
-        # EnumDisplaySettingsW会与preload_cuda_dlls加载的NVIDIA运行库冲突 → 0xC0000005闪退
-        self._refresh_hz = _query_refresh_hz(self.cfg.get("monitor"))
-        self.log(f"[初始化] 刷新率查询完成：{self._refresh_hz}Hz")
         # 显示器列表同样必须在TRT加载开始前枚举并缓存——GUI晚于模型加载线程
         # 初始化，若GUI在TRT会话创建期间并发调用EnumDisplayMonitors会触发
         # 0xC0000005原生崩溃（提权实例4次崩溃均复现于此竞态）
@@ -294,12 +243,22 @@ class Engine:
                     pass
         threading.Thread(target=work, daemon=True).start()
     def _sync_capture_to_model(self):
-        """捕获区域自动匹配模型输入尺寸（模型按该尺度训练，其他尺寸会尺度失配）"""
+        """捕获区域=模型输入×capture_scale（FOV倍率）。scale=1行为与旧版完全
+        一致；>1时GPU内核双线性把大FOV缩到模型输入N×N推理（解码端按区域/输入
+        比例映射回区域坐标）——不再把FOV锁死在模型输入上。目标变小偏离训练
+        分布的精度代价由capture_scale使用者自行权衡（小模型换大FOV的常见诉求）"""
         size = int(getattr(self.detector, "input_size", 0) or 0)
-        if size and int(self.cfg.get("capture_size", 0)) != size:
-            self.cfg["capture_size"] = size
+        if not size:
+            return
+        scale = min(4.0, max(1.0, float(self.cfg.get("capture_scale", 1.0) or 1.0)))
+        region = max(size, int(round(size * scale / 8.0)) * 8)
+        if self.pipeline is not None:
+            self.pipeline.blob_n = size   # 预处理内核输出=模型输入，attach时生效
+        if int(self.cfg.get("capture_size", 0)) != region:
+            self.cfg["capture_size"] = region
             self._save()
-            self.log(f"[捕获] 区域大小已自动匹配模型输入：{size}×{size}")
+            tip = "" if scale <= 1.0 else f"（FOV倍率{scale:.2f}，GPU缩放至{size}×{size}推理）"
+            self.log(f"[捕获] 区域大小已自动匹配模型输入：{region}×{region}{tip}")
     def _revalidate_selected_classes(self, names):
         """换模型后校验类别筛选：selected_classes持久化的是类别id，换模型后
         id含义/数量可能完全不同——残留旧id集合会把新模型目标全部过滤掉
@@ -422,9 +381,7 @@ class Engine:
         if not getattr(self, "_tp_boost", False):
             _timer_resolution(True)
             self._tp_boost = True
-        self._auto_fps = 0.0      # 自适应拍频（0=尚未对齐，首个推理帧取用户值）
         self._infer_ema = 0.0
-        self._ovl = 0
         self._next_t = 0.0
         self.log("[引擎] 推理已启动，长按热键时启用跟随辅助（AimYolo原生算法：每帧直移目标中心）")
     def stop(self):
@@ -515,6 +472,35 @@ class Engine:
                 k32.SetThreadAffinityMask(_th, 1 << (n - 1 - pin))
         except Exception:
             pass
+    def _fire_click_async(self):
+        """异步开枪：完整点击投递到专用点击线程（不阻塞检测帧循环）"""
+        try:
+            self._click_q.put_nowait(True)
+        except Exception:
+            pass
+
+    def _click_worker(self):
+        """专用点击线程：click_down→20ms→click_up。检测/控制线程只投递不等待"""
+        while not self._exit.is_set():
+            try:
+                self._click_q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if self._exit.is_set():
+                break
+            b = self.backend
+            if b is None:
+                continue
+            try:
+                b.click_down()
+                time.sleep(0.02)
+                b.click_up()
+            except Exception as e:
+                t = time.perf_counter()
+                if t - self._move_fail_t > 2.0:
+                    self._move_fail_t = t
+                    self.log(f"[鼠标] 点击失败：{e}")
+
     def _capture_worker(self):
         """常驻捕获线程：整个进程生命周期固定一个COM apartment，避免跨线程COM崩溃"""
         self._boost_current_thread(pin=0)
@@ -592,13 +578,15 @@ class Engine:
         t0 = time.perf_counter()
         new_frame = False
         if cap.gpu_mode:
-            # GPU直通零拷贝。有新帧→拷进管线纹理推理；无新帧→复用上次结果。
-            # 重复帧画面未变→检测结果必然相同，推理是纯浪费：GPU占用≈
-            # 游戏实际帧率×单帧耗时（而非推理速率×单帧耗时），降争抢降延迟。
-            # 跟随/瞬狙/触发只处理新帧（见下），拍频只保证画面更新后最多1拍被推理
+            # GPU直通零拷贝。检测帧率严格按设定值运转（不随屏幕刷新率降速）：
+            # 每个tick都对管线常驻纹理真实推理一次——有新帧用新画面，重复帧
+            # 用上一帧画面（纹理未变=同一画面，同样是真实推理）。
+            # 设置的帧率是多少，实际推理速率就是多少。
+            # 跟随/瞬狙/触发仍只处理新帧（画面变化才有控制意义，见下）
             new_frame = cap.grab_gpu()
             if new_frame:
                 self.region = dict(cap.region)
+            if getattr(self.pipeline, "tex", None):
                 try:
                     dets, ms = self.detector.infer_gpu(self.pipeline)
                     self._last_ms = ms
@@ -606,11 +594,9 @@ class Engine:
                     self.log(f"[GPU] 管线故障：{e}——推理已停止")
                     self._force_stop()
                     return
-            elif not getattr(self.pipeline, "tex", None):
-                time.sleep(0.002)
-                return
             else:
-                dets, ms = self.boxes, self._last_ms
+                time.sleep(0.002)   # 首帧尚未到达：等捕获出图
+                return
             # 预览回读：新帧即回读，但限频60Hz——readback的CopyResource+Map会
             # 强制GPU同步，捕获率240Hz时逐帧回读会在热循环里叠加同步开销。
             # 发布率即预览有效帧率（单层节流语义不变），60fps预览足够流畅。
@@ -666,28 +652,30 @@ class Engine:
                 if self.cfg.get("strategy", "最近中心") == "最高置信度":
                     best = max(dets, key=lambda d: d[4])
                 else:
-                    # 目标锁定迟滞：上一帧跟随的目标仍在（有框几何中心距其<80px）
-                    # 则继续跟它，不再每帧按"离准星最近"重选——敌人+敌人头双框
-                    # 同屏时两者中心差几十px，按最近重选=每帧在头/身框间跳变=Y轴狂震。
-                    prev = getattr(self, "_lock_tgt", None)
-                    best = None
-                    if prev is not None:
-                        cand = min(dets, key=lambda d:
-                                   ((d[0] + d[2]) / 2.0 - prev[0]) ** 2
-                                   + ((d[1] + d[3]) / 2.0 - prev[1]) ** 2)
-                        if ((cand[0] + cand[2]) / 2.0 - prev[0]) ** 2 \
-                                + ((cand[1] + cand[3]) / 2.0 - prev[1]) ** 2 <= 80 ** 2:
-                            best = cand
-                    if best is None:
-                        best = min(dets, key=lambda d:
-                                   ((d[0] + d[2]) / 2.0 - w_ / 2.0) ** 2
-                                   + ((d[1] + d[3]) / 2.0 - h_ / 2.0) ** 2)
+                    # 目标连续性/选择逻辑在 core/tracker.py（IoU匹配→中心距
+                    # 迟滞→最近准星三级回退，独立模块可单测）。
+                    # sticky：准星已吸在上一目标锁定圈内→重选按"距上一帧位置
+                    # 最近"而非"距准星最近"——两个敌人距准星远近接近时按准星
+                    # 选=每帧交替胜出=跟随点110px来回甩吸不住（实测13:54日志）
+                    sticky = False
+                    _tp = self._tracker.pos
+                    if _tp is not None:
+                        _sdx = _tp[0] - w_ / 2.0
+                        _sdy = _tp[1] - h_ / 2.0
+                        sticky = (_sdx * _sdx + _sdy * _sdy) \
+                            < float(self.cfg.get("lock_radius", 15.0)) ** 2
+                    best = self._tracker.select(dets, w_, h_, sticky=sticky)
+                self._miss = 0   # 重新检出：漏检容忍计数归零
+                # 跟踪状态（速度EMA/锁定框/预测偏移）在 core/tracker.py 维护
+                self._tracker.update(best, now)
+                dxp, dyp = self._tracker.predict_offset(
+                    enabled=bool(self.cfg.get("aim_predict", True)),
+                    fps=self._nfps or self.fps,
+                    infer_ms=getattr(self, "_infer_ema", 0.0))
                 # 跟随点Y偏移：-0.5=框顶 0=中心 +0.5=框底
                 off = max(-0.5, min(0.5, float(self.cfg.get("aim_offset_y", 0.0) or 0.0)))
-                bx = (best[0] + best[2]) / 2.0
-                by = best[1] + (best[3] - best[1]) * (0.5 + off)
-                self._lock_tgt = ((best[0] + best[2]) / 2.0,
-                                  (best[1] + best[3]) / 2.0)  # 迟滞用：几何中心
+                bx = (best[0] + best[2]) / 2.0 + dxp
+                by = best[1] + (best[3] - best[1]) * (0.5 + off) + dyp
                 ex, ey = bx - w_ / 2.0, by - h_ / 2.0
                 dist = (ex * ex + ey * ey) ** 0.5
                 self.target_err = dist
@@ -697,10 +685,31 @@ class Engine:
                               else "瞬狙中" if snapping
                               else "已跟随" if self.lock_flag
                               else "跟随中" if aiming else "搜索目标")
+                # 滞回锁定v3——观察窗判据（物理正确，磁吸与防晃统一）：
+                # 吸上（dist<死区）后进入保持态；误差落在死区~3倍死区之间时
+                # 不猜来源，开3帧观察窗：抖动会回摆到死区内（继续保持静止），
+                # 玩家拉拽/目标移动不回摆（50ms后解除跟随拉回=磁吸）。
+                # 单帧幅度判据不可行：±3px抖动的帧间差与玩家轻挪幅度重叠，
+                # 无论阈值多少都会误伤（v2实测：burst误触发26/110帧晃动回归）
+                dz = float(self.cfg.get("deadzone", 2.0))
+                if not (aiming and dist < float(self.cfg.get("lock_radius", 15.0)) * 4):
+                    self._lock_hold = False   # 未按键或误差远离：保持态必然解除
+                    self._hold_pending = 0
+                if dist < dz:
+                    self._lock_hold = True
+                    self._hold_pending = 0
+                elif dist > dz * 3.0:
+                    self._lock_hold = False
+                    self._hold_pending = 0
+                elif self._lock_hold:
+                    self._hold_pending = getattr(self, "_hold_pending", 0) + 1
+                    if self._hold_pending >= 3:
+                        self._lock_hold = False   # 3帧未回摆：非抖动，解除拉回
+                        self._hold_pending = 0
                 if snapping:
                     # 瞬狙瞄点独立：默认框顶（爆头线），不随跟随「跟随点Y偏移」
                     off_s = max(-0.5, min(0.5, float(self.cfg.get("snap_offset_y", -0.5))))
-                    ey = (best[1] + (best[3] - best[1]) * (0.5 + off_s)) - h_ / 2.0
+                    ey = (best[1] + (best[3] - best[1]) * (0.5 + off_s)) - h_ / 2.0 + dyp
                     dist = (ex * ex + ey * ey) ** 0.5
                     # 瞬狙：先判定吸上（本帧误差=上一帧移动的闭环结果）开枪。
                     # 吸附用自适应增益：起步保守试探，正常收敛逐帧加速到
@@ -722,9 +731,7 @@ class Engine:
                     self._snap_px = ex
 
                     def _snap_fire():
-                        self.backend.click_down()
-                        time.sleep(0.02)
-                        self.backend.click_up()
+                        self._fire_click_async()   # 点击放专用线程：检测帧循环不再被20ms阻塞
                     if dist < 12.0:
                         if not on_cool:
                             try:
@@ -759,17 +766,51 @@ class Engine:
                             except Exception as e:
                                 self.log(f"[瞬狙] 点击失败：{e}")
                             self._snap_last = now
-                elif aiming and dist >= float(self.cfg.get("deadzone", 2.0)):
+                elif aiming and dist >= dz and not getattr(self, "_lock_hold", False):
                     # 鼠标速度：1.0=每帧直满；<1.0=每帧朝目标走剩余误差的百分比
                     spd = min(1.0, max(0.05, float(self.cfg.get("aim_speed", 1.0))))
                     # 视角增益K：鼠标移动1px时目标在屏幕上反向移动的像素数
                     # （由游戏灵敏度/FOV/分辨率决定）。步长=误差/K：
                     # K=游戏真实增益时每帧一步到位（spd=1.0零过冲完美吸附）
                     k_gain = max(0.1, float(self.cfg.get("sens_k", 1.0) or 1.0))
+                    # sens_k自动标定（吸附震荡/甩飞的根本解）：本软件每次发出
+                    # 的移动量已知，画面里目标反向位移可测——每帧都是一次K的
+                    # 闭环测量。样本=两帧测量差÷期间两次移动的合成投影：
+                    #   k_sample = -((aim_t-aim_t-2)·(mv_t-1+mv_t-2))/|mv合成|²
+                    # 延迟buf下单帧样本实际跨两次移动——单帧除会系统性高估
+                    # 2倍（实测K_est冲到3.06≈2×1.4实锤）。EMA收敛后固定增益
+                    # 即几何单调收敛——K标定偏差才是吸附震荡的根源。v1的自适应
+                    # 增益在2帧回路延迟下与振荡相位错位反而助长震荡/卡死
+                    # （按住键纹丝不动），已撤销
+                    a2 = getattr(self, "_aim_2ago", None)
+                    m1 = getattr(self, "_mv_1ago", None)
+                    m2 = getattr(self, "_mv_2ago", None)
+                    k_user = k_gain
+                    if a2 is not None and m1 is not None and m2 is not None:
+                        sx_ = m1[0] + m2[0]
+                        sy_ = m1[1] + m2[1]
+                        denom = sx_ * sx_ + sy_ * sy_
+                        if denom > 9.0:   # 两次合成移动<3px无信息量，跳过防噪声放大
+                            k_sample = -((bx - a2[0]) * sx_ + (by - a2[1]) * sy_) / denom
+                            # 域限制剔除目标跳变帧（110px甩动会给荒谬样本）
+                            if 0.05 < k_sample < 8.0:
+                                k_est = getattr(self, "_k_est", k_user)
+                                alpha = 0.3 if getattr(self, "_k_n", 0) < 25 else 0.1
+                                self._k_est = k_est + (k_sample - k_est) * alpha
+                                self._k_n = getattr(self, "_k_n", 0) + 1
+                                # 收敛结果偏离用户标定值2.5倍以上不采信（异常保护）
+                                if abs(self._k_est - k_user) < 2.5 * k_user:
+                                    k_gain = max(0.1, self._k_est)
+                    # aim历史滚动（mv滚动在移动执行后）
+                    self._aim_2ago = getattr(self, "_aim_1ago", None)
+                    self._aim_1ago = (bx, by)
                     try:
                         if spd >= 0.999 and k_gain <= 1.001 \
                                 and isinstance(self.backend, SendInputBackend):
                             self.backend.move_abs(rx + bx, ry + by)  # AimYolo原生绝对直达（仅K≈1低灵敏度稳）
+                            # 绝对直达无相对移动量：mv滚动置零占位（K标定自动跳过无样本帧）
+                            self._mv_2ago = self._mv_1ago
+                            self._mv_1ago = (0.0, 0.0)
                         else:
                             # 步长基准=目标相对准星(区域中心)的屏幕误差——
                             # 绝不读光标位置：raw input游戏会把OS光标推到屏幕
@@ -814,6 +855,9 @@ class Engine:
                             self._res_y -= sy
                             if sx or sy:
                                 self.backend.move(sx, sy)
+                            # mv历史滚动：存实际发出的相对移动向量（供下帧K标定）
+                            self._mv_2ago = self._mv_1ago
+                            self._mv_1ago = (dxm, dym)
                     except Exception as e:
                         if now - self._move_fail_t > 2.0:
                             self._move_fail_t = now
@@ -824,18 +868,35 @@ class Engine:
                              f"距离={dist:.0f}px {'发射' if aiming else '待机'}")
             else:
                 self.lock_flag = False
-                self._lock_tgt = None  # 目标消失，下帧重新按最近中心选
-                self._curve_t = 0.0    # 曲线进度一并清零，防下次带旧进度斜切
-                self.state = ("跟随已关闭" if not self.aim_enabled
-                              else "搜索目标" if aiming else "运行中")
+                # 漏检容忍：目标短暂遮挡/闪断1~3帧时保留锁定状态——下帧目标
+                # 回来IoU续锁成功（实测13:54日志：漏检1帧即reset→重选跳到
+                # 110px外的另一目标=跟随点甩动吸不住）。连续漏检超4帧才清状态
+                self._miss = getattr(self, "_miss", 0) + 1
+                if self._miss <= 3:
+                    self.state = ("跟随已关闭" if not self.aim_enabled
+                                  else "搜索目标" if aiming else "运行中")
+                else:
+                    self._tracker.reset()  # 目标消失：锁定框/速度/时间戳全部失效
+                    self._lock_hold = False  # 滞回保持态一并解除（新目标重新吸附）
+                    self._aim_2ago = None  # K标定样本链失效（跨目标样本会污染估计）
+                    self._mv_1ago = None
+                    self._mv_2ago = None
+                    self._curve_t = 0.0    # 曲线进度一并清零，防下次带旧进度斜切
+                    self.state = ("跟随已关闭" if not self.aim_enabled
+                                  else "搜索目标" if aiming else "运行中")
             if not snapping:   # 瞬狙增益状态只在按住期间保留，松开即重置
                 self._snap_ag = 0.4
                 self._snap_flip = 0
                 self._snap_px = 0.0
-            dt = now - self._last_tick
-            # 帧率显示=真实画面更新率(新帧率)：重复帧tick不计入
-            self.fps = 0.9 * self.fps + 0.1 * (1.0 / max(min(dt, 0.5), 0.001))
-            self._last_tick = now
+            dtn = now - self._last_nframe
+            if dtn > 0:
+                # 新帧率（画面更新率）：仅目标预测补偿使用，与推理速率无关
+                self._nfps = 0.9 * self._nfps + 0.1 * (1.0 / min(dtn, 0.5))
+            self._last_nframe = now
+        dt = now - self._last_tick
+        # 帧率显示=实际推理速率：每个tick都真实推理，达到设定值即正常
+        self.fps = 0.9 * self.fps + 0.1 * (1.0 / max(min(dt, 0.5), 0.001))
+        self._last_tick = now
         self.infer_ms = ms
         with self.lock:
             if new_frame:
@@ -845,40 +906,20 @@ class Engine:
             if self.preview_on and frame is not None:
                 self.frame = frame
                 self.frame_seq += 1
-        # —— 自适应拍频（移植C++版v179/v194）——
-        # EMA/降拍只统计真实推理帧（重复帧不推理，无新耗时样本）。
-        # GPU被游戏抢占时降拍让路（游戏不掉帧，恢复后自动回满拍）——
-        # 这是3080级满载显卡上"游戏内卡顿吸不住"的解药。
-        user_fps = max(30.0, float(self.cfg.get("detect_fps", 240)))
-        if new_frame:
-            auto = self._auto_fps or user_fps
-            ema = self._infer_ema
-            ema = ms if ema <= 0.0 else ema * 0.9 + ms * 0.1
-            self._infer_ema = ema
-            if ms > 150.0:
-                # 尖峰：游戏场景加载/大图切换抢占GPU——立即降拍30让游戏先跑
-                if auto > 30.0:
-                    auto = 30.0
-                    self.log(f"[拍频] 单帧{ms:.0f}ms，GPU被游戏抢占，降拍30让路（恢复后自动回满）")
-                self._ovl = 0
-            elif ema > 10.0:
-                self._ovl += 1
-                if self._ovl > 60 and auto > 75.0:   # 连续0.5秒超载才降，偶发尖峰不误触发
-                    auto = 75.0
-                    self._ovl = 0
-                    self.log("[拍频] 推理持续超载，降拍75让路（恢复后自动回满）")
-            else:
-                self._ovl = 0
-                if ema < 5.0 and auto < user_fps:
-                    auto = user_fps
-                    self.log("[拍频] 负载恢复，回满拍")
-            self._auto_fps = auto
-        # 拍频对齐：绝对时刻累加，落后则重新对齐——防降拍后连跑不睡眠（拍频失效）
-        auto = self._auto_fps or user_fps
-        self._next_t += 1.0 / auto
+        # —— 推理耗时EMA（预测补偿/状态栏耗时显示用）——
+        ema = self._infer_ema
+        self._infer_ema = ms if ema <= 0.0 else ema * 0.9 + ms * 0.1
+        # 拍频：严格按用户设置的检测帧率运转——不随屏幕刷新率、不随负载降速，
+        # 设定值是多少实际就跑多少（GPU扛不住时推理自然变慢，帧率如实反映）。
+        # 绝对时刻累加对齐，落后则重新对齐——防单帧超时后连跑不睡眠（拍频失效）
+        tick_hz = max(30.0, float(self.cfg.get("detect_fps", 240)))
+        self._next_t += 1.0 / tick_hz
         now2 = time.perf_counter()
         if self._next_t < now2:
-            self._next_t = now2 + 1.0 / auto
+            # 单帧耗时超预算（已落后于设定节拍）：不补睡眠、立即跑下一帧——
+            # 实际帧率=GPU能跑多快就多快。若此处仍睡满整个节拍周期，
+            # 每帧会被额外拖长1/tick_hz（实测10ms推理+8ms睡眠→49fps）
+            self._next_t = now2
         d = self._next_t - now2
         if d > 0:
             time.sleep(d)   # timeBeginPeriod(1)下精度~1ms，无需自旋（自旋持GIL会拖慢控制线程）
@@ -1165,7 +1206,6 @@ class Engine:
                 "locked": self.lock_flag, "provider": self.provider,
                 "backend": self.backend.name if self.backend else "-",
                 "capture_mode": self.capture_mode,
-                "refresh_hz": self._refresh_hz,
                 "lock_time": self.lock_time_total,
                 "aim_on": self.aim_enabled,
                 "uptime": (time.perf_counter() - self.start_ts)
@@ -1173,19 +1213,31 @@ class Engine:
             }
     def update_cfg(self, key, value):
         if key == "capture_size" and self.detector is not None:
-            # 强制锁定模型输入尺寸（模型按该尺度训练，其他尺寸会检测错位）
+            # 保留FOV倍率语义：区域=模型输入×capture_scale（旧版强制1:1）
             size = int(getattr(self.detector, "input_size", 0) or 0)
             if size:
-                value = size
+                scale = min(4.0, max(1.0, float(self.cfg.get("capture_scale", 1.0) or 1.0)))
+                value = max(size, int(round(size * scale / 8.0)) * 8)
+        elif key == "capture_scale":
+            value = min(4.0, max(1.0, float(value or 1.0)))
         with self.lock:
             self.cfg[key] = value
             det = self.detector
-        if key == "conf" and det is not None:
+        if key == "capture_scale" and det is not None:
+            # scale变化→重算区域尺寸（capture worker按capture_size变化自动重建捕获）
+            size = int(getattr(det, "input_size", 0) or 0)
+            if size:
+                region = max(size, int(round(size * value / 8.0)) * 8)
+                if int(self.cfg.get("capture_size", 0)) != region:
+                    with self.lock:
+                        self.cfg["capture_size"] = region
+                    self.log(f"[捕获] FOV倍率={value:.2f}，区域={region}×{region}"
+                             f"（GPU缩放至{size}×{size}推理）")
+        elif key == "conf" and det is not None:
             det.conf = float(value)
         elif key == "nms_iou" and det is not None:
             det.nms_iou = float(value)
         elif key == "monitor":
-            self._refresh_hz = _query_refresh_hz(value)
             if self.pipeline is not None and value and \
                     value not in self.pipeline.adapter_outputs:
                 self.log("[GPU] 警告：新显示器由其他适配器输出——GPU直通绑定当前适配器，"

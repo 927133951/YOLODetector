@@ -2,6 +2,7 @@
 """CCTools - 主程序入口"""
 import os
 import sys
+import time
 import ctypes
 import traceback
 import threading
@@ -102,7 +103,30 @@ def _acquire_single_instance():
         return err != 5             # ERROR_ACCESS_DENIED=5
     except Exception:
         return True                 # 守卫机制自身故障不拦截正常启动
+def _cleanup_old_logs():
+    """日志治理：logs目录cctools_*.log保留最近14天，更早自动删除（防无限增长）"""
+    try:
+        base = (os.path.dirname(os.path.abspath(sys.executable))
+                if getattr(sys, "frozen", False)
+                else os.path.dirname(os.path.abspath(__file__)))
+        log_dir = os.path.join(base, "logs")
+        if not os.path.isdir(log_dir):
+            return
+        cutoff = time.time() - 14 * 86400
+        for name in os.listdir(log_dir):
+            if not (name.startswith("cctools_") and name.endswith(".log")):
+                continue
+            p = os.path.join(log_dir, name)
+            try:
+                if os.path.getmtime(p) < cutoff:
+                    os.remove(p)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
 def main():
+    _cleanup_old_logs()
     _setup_frozen_logging()
     # 进程级HIGH_PRIORITY_CLASS：线程优先级只是进程优先级类内的相对值，
     # 默认NORMAL类下即使线程设HIGHEST，系统繁忙时段依然会被降权调度

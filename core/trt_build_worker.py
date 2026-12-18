@@ -43,7 +43,10 @@ def run_worker(argv):
                     "trt_engine_cache_path": cache_dir,
                     "trt_timing_cache_enable": "True",
                     "trt_timing_cache_path": cache_dir,
+                    "trt_builder_optimization_level": "5",   # 与主进程Detector一致
                     "device_id": device}
+        # 严禁加trt_cuda_graph_enable：与本软件零拷贝管线不兼容（blob地址
+        # 变化后图重放读失效地址→0xC0000005原生崩溃，实测实锤）
         print("[预热] 开始编译TensorRT FP16引擎（首次1-3分钟，无细粒度进度属正常）...", flush=True)
         so = ort.SessionOptions()
         so.log_severity_level = 3

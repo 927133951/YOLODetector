@@ -105,6 +105,8 @@ class GPUPipeline:
         self._kernel = None
         self._linear = None
         self._blob = None
+        self.blob_n = None           # 预处理输出边长（=模型输入）；None=与纹理同尺寸
+        self._blob_n = 0
         self._mapped = False
         self._launch = None
         self._lc = None
@@ -198,28 +200,101 @@ class GPUPipeline:
     def _ensure_cuda(self):
         if self._stream is not None:
             return
-        from cuda.core import Device, Program, ProgramOptions
+        from cuda.core import Device, Program, ProgramOptions, StreamOptions
         d = Device(self.cuda_ordinal)
         d.set_current()
-        self._stream = d.create_stream()
+        # 高优先级CUDA流（priority=-1）：游戏占满GPU时WDDM按流优先级调度——
+        # 预处理内核在争用下优先拿到时间片，stage耗时不再被游戏渲染拉长
+        try:
+            self._stream = d.create_stream(options=StreamOptions(priority=-1))
+        except Exception:
+            self._stream = d.create_stream()   # 老驱动/老cuda-python回退默认流
         self._linear = d.allocate(self._w * self._h * 4, stream=self._stream)
-        self._blob = d.allocate(3 * self._h * self._w * 4, stream=self._stream)
+        n = int(self._blob_n or self._w)
+        self._blob = d.allocate(3 * n * n * 4, stream=self._stream)
         self.blob_ptr = int(self._blob.handle)
         cc = getattr(d, "compute_capability", (8, 6))
         arch = f"compute_{cc[0] * 10 + cc[1]}" if isinstance(cc, (tuple, list)) else f"compute_{cc}"
-        src = f'''
-extern "C" __global__ void bgra_to_rgb_nchw(const uchar4* src, float* dst) {{
+        npix = self._w * self._h
+        if n != self._w or n != self._h:
+            # 双线性重采样：捕获区域(S×S)→模型输入(N×N)。解除"捕获尺寸=模型
+            # 输入"的FOV绑定：大FOV捕获仍喂N×N（目标变小偏离训练分布的精度
+            # 代价由capture_scale使用者自行权衡）
+            src = f'''
+extern "C" __global__ void bgra_to_rgb_nchw(const void* srcv, float* dst) {{
+    const int SW = {self._w}, SH = {self._h}, N = {n};
+    const uchar4* src = (const uchar4*)srcv;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N * N) return;
+    int x = i % N, y = i / N;
+    float sx = (x + 0.5f) * ((float)SW / (float)N) - 0.5f;
+    float sy = (y + 0.5f) * ((float)SH / (float)N) - 0.5f;
+    int x0 = (int)floorf(sx), y0 = (int)floorf(sy);
+    float fx = sx - (float)x0, fy = sy - (float)y0;
+    if (x0 < 0) {{ x0 = 0; fx = 0.0f; }}
+    if (x0 > SW - 1) {{ x0 = SW - 1; fx = 0.0f; }}
+    if (y0 < 0) {{ y0 = 0; fy = 0.0f; }}
+    if (y0 > SH - 1) {{ y0 = SH - 1; fy = 0.0f; }}
+    int x1 = x0 + 1; if (x1 > SW - 1) x1 = SW - 1;
+    int y1 = y0 + 1; if (y1 > SH - 1) y1 = SH - 1;
+    const uchar4 p00 = src[y0 * SW + x0];
+    const uchar4 p01 = src[y0 * SW + x1];
+    const uchar4 p10 = src[y1 * SW + x0];
+    const uchar4 p11 = src[y1 * SW + x1];
+    const float w00 = (1.0f - fx) * (1.0f - fy);
+    const float w01 = fx * (1.0f - fy);
+    const float w10 = (1.0f - fx) * fy;
+    const float w11 = fx * fy;
+    float r = w00 * p00.z + w01 * p01.z + w10 * p10.z + w11 * p11.z;
+    float g = w00 * p00.y + w01 * p01.y + w10 * p10.y + w11 * p11.y;
+    float b = w00 * p00.x + w01 * p01.x + w10 * p10.x + w11 * p11.x;
+    dst[(0 * N + y) * N + x] = r * (1.0f / 255.0f);   // R
+    dst[(1 * N + y) * N + x] = g * (1.0f / 255.0f);   // G
+    dst[(2 * N + y) * N + x] = b * (1.0f / 255.0f);   // B
+}}
+'''
+            grid = (n * n + 255) // 256
+        elif self._w % 4 == 0:
+            # uint4向量化：每线程一次16B加载处理4个连续像素（W%4==0保证
+            # 组内不跨行、行起始16B对齐），线程数降为1/4，预处理耗时显著下降
+            src = f'''
+extern "C" __global__ void bgra_to_rgb_nchw(const void* srcv, float* dst) {{
+    const int W = {self._w}, H = {self._h};
+    const uint4* src4 = (const uint4*)srcv;
+    int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= {npix // 4}) return;
+    uint4 v = src4[i4];
+    const uchar4* px = (const uchar4*)&v;
+    const int y = (i4 * 4) / W;
+    const int x0 = i4 * 4 - y * W;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {{
+        const int x = x0 + k;
+        const uchar4 p = px[k];
+        dst[(0 * H + y) * W + x] = p.z * (1.0f / 255.0f);   // R
+        dst[(1 * H + y) * W + x] = p.y * (1.0f / 255.0f);   // G
+        dst[(2 * H + y) * W + x] = p.x * (1.0f / 255.0f);   // B
+    }}
+}}
+'''
+            grid = (npix // 4 + 255) // 256
+        else:
+            # 非整除4的奇数尺寸：保守标量路径
+            src = f'''
+extern "C" __global__ void bgra_to_rgb_nchw(const void* srcv, float* dst) {{
     const int W = {self._w}, H = {self._h}, pitchBytes = {self._w * 4};
+    const uchar4* src = (const uchar4*)srcv;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= W * H) return;
     int x = i % W, y = i / W;
     const uchar4* row = (const uchar4*)((const char*)src + y * pitchBytes);
     uchar4 p = row[x];
-    dst[(0 * H + y) * W + x] = p.z / 255.0f;   // R
-    dst[(1 * H + y) * W + x] = p.y / 255.0f;   // G
-    dst[(2 * H + y) * W + x] = p.x / 255.0f;   // B
+    dst[(0 * H + y) * W + x] = p.z * (1.0f / 255.0f);   // R
+    dst[(1 * H + y) * W + x] = p.y * (1.0f / 255.0f);   // G
+    dst[(2 * H + y) * W + x] = p.x * (1.0f / 255.0f);   // B
 }}
 '''
+            grid = (npix + 255) // 256
         prog = Program(src, code_type="c++", options=ProgramOptions(arch=arch))
         mod = prog.compile("ptx")
         self._kernel = mod.get_kernel("bgra_to_rgb_nchw")
@@ -227,16 +302,17 @@ extern "C" __global__ void bgra_to_rgb_nchw(const uchar4* src, float* dst) {{
         from cuda.core import launch, LaunchConfig
         from cuda.bindings import runtime
         self._launch = launch
-        self._lc = LaunchConfig(grid=(self._w * self._h) // 256, block=256)
+        self._lc = LaunchConfig(grid=grid, block=256)
         self._rt = runtime
 
     # ---------- 捕获线程：创建/注册常驻纹理 ----------
     def attach(self, w, h):
-        if self._registered and self._w == w and self._h == h:
+        n = int(self.blob_n or w)
+        if self._registered and self._w == w and self._h == h and self._blob_n == n:
             return
-        if self._registered and (self._w != w or self._h != h):
-            # 尺寸变更：CUDA侧必须整体重建——内核W/H是编译期硬编码、
-            # LaunchConfig/grid与linear/blob缓冲都按首次attach尺寸分配，
+        if self._registered:
+            # 尺寸/blob目标尺寸变更：CUDA侧必须整体重建——内核W/H/N是编译期
+            # 硬编码、LaunchConfig/grid与linear/blob缓冲都按首次attach尺寸分配，
             # 不重建则预处理产出行错位垃圾（预览正常但推理永远空框）
             self._unregister()
             self._stream = None
@@ -246,6 +322,7 @@ extern "C" __global__ void bgra_to_rgb_nchw(const uchar4* src, float* dst) {{
             self._kernel = None
             self._lc = None
         self._w, self._h = w, h          # 先于_ensure_cuda：缓冲尺寸依赖它
+        self._blob_n = n
         self._ensure_cuda()
         if self._res:
             self._unregister()

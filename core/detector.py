@@ -124,27 +124,15 @@ def _notify(progress, msg):
         print(msg, flush=True)
 
 def _auto_install_trt_deps(progress=None):
-    """源码运行：pip自动补装TRT依赖链（仅nvidia/tensorrt wheels）。
-    装完需重启软件生效（DLL在进程启动时加载）"""
-    import subprocess
-    try:
-        import onnxruntime  # noqa: F401
-    except ImportError:
-        _notify(progress, "[推理] onnxruntime-gpu未安装——请手动执行: pip install onnxruntime-gpu==1.23.2"
-                          "（自动补装被禁止，防版本升级破坏依赖链）")
-        return False
-    _notify(progress, "[推理] 自动安装TensorRT依赖（pip最长15分钟，请勿关闭软件）: " + ", ".join(TRT_DEPS))
-    try:
-        r = subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade"] + TRT_DEPS,
-                           capture_output=True, text=True, timeout=900)
-        if r.returncode == 0:
-            _notify(progress, "[推理] 依赖安装完成，请重启软件以启用TensorRT")
-            return True
-        _notify(progress, f"[推理] 依赖安装失败: {(r.stderr or '')[-300:]}")
-        return False
-    except Exception as e:
-        _notify(progress, f"[推理] 依赖自动安装异常: {e}")
-        return False
+    """不再运行中pip补装依赖（历史事故：临时TRT失败触发--upgrade到不兼容
+    新版onnxruntime-gpu→cublas64_13.dll缺失→环境报废需手动回滚）。
+    现在只给出明确的手动修复指引，让用户在可控时机执行。"""
+    _notify(progress,
+            "[推理] TensorRT依赖缺失/异常，不再自动pip补装（防版本升级破坏依赖链）。"
+            "请手动执行: pip install \"tensorrt-cu12>=10.9,<11\" nvidia-cudnn-cu12 "
+            "nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 然后重启软件；"
+            "软件当前已回退CUDA继续运行")
+    return False
 
 class Detector:
     """推理器：自动适配各版本输出结构，返回 [x1,y1,x2,y2,置信度,类别id]（区域坐标）
@@ -153,6 +141,9 @@ class Detector:
         self.conf = conf
         self.nms_iou = nms_iou
         self.pipeline = pipeline
+        self._progress = progress   # GPU输出过滤失败回退时需要日志通道
+        self._gpu_out_failed = False
+        self._gpu_out = False
         self.seg = {"stage": 0.0, "run": 0.0, "copy": 0.0, "dec": 0.0}  # 分段耗时EMA(ms)
         self.names = {}
         self.family = "未知"
@@ -180,7 +171,13 @@ class Detector:
                         "trt_engine_cache_path": cache_dir,
                         "trt_timing_cache_enable": "True",
                         "trt_timing_cache_path": cache_dir,
+                        # 编译优化等级5（默认3）：tactic搜索更充分，推理耗时
+                        # 进一步压低。代价=首次编译更久（缓存后无感知）
+                        "trt_builder_optimization_level": "5",
                         "device_id": str(did)}
+            # 注意：trt_cuda_graph_enable实测与本软件零拷贝管线不兼容——CUDA
+            # Graph重放锁定首次推理的输入blob地址，管线帧纹理映射/尺寸重建换
+            # blob_ptr后图重放读失效地址→0xC0000005原生崩溃，严禁开启
             last_err = None
             for step in ("init", "cache", "deps"):
                 if step == "cache":
@@ -243,6 +240,7 @@ class Detector:
         _p("[推理] 会话创建完成，预热推理测试...")
         dummy = np.zeros((1, 3, self.input_size, self.input_size), np.float32)
         out = self.sess.run(None, {self.inp_name: dummy})[0]
+        self._out_shape = out.shape   # GPU输出过滤：需要warmup实测的确切输出形状
         self.layout = self._detect_layout(out.shape, e2e_meta)
         if self.layout == "e2e" and not self.names:
             self.names = {0: "类别0"}
@@ -322,9 +320,163 @@ class Detector:
                             np.float32,
                             [1, 3, self.input_size, self.input_size],
                             pipeline.blob_ptr)
-        self._io.bind_output(self._out_name)   # CPU输出：推理引擎内部完成D2H
         self._bound_ptr = pipeline.blob_ptr    # 管线尺寸重建会换blob，需检测重绑
         self._gpu_io_ready = True
+        # —— 输出侧：默认绑定GPU显存，NVRTC过滤内核在GPU上按conf阈值压缩后
+        #    只回传几十行（替代全量输出~1MB的D2H+CPU逐anchor解码）。
+        #    任何异常→回退CPU输出路径，不影响可用性 ——
+        self._gpu_out = False
+        if self._gpu_out_failed:
+            self._io.bind_output(self._out_name)   # GPU输出路径已被禁用：CPU输出
+        else:
+            try:
+                self._setup_gpu_out(pipeline)
+                self._gpu_out = True
+            except Exception as e:
+                # 注意：_setup_gpu_out可能已把输出绑到GPU再在编译内核时失败——
+                # io_binding里同名输出重复绑定行为未定义，必须整体重建
+                self._pmsg(f"[推理] GPU输出过滤不可用（{e}），使用CPU输出路径")
+                self._io = self.sess.io_binding()
+                self._io.bind_input(self.inp_name, "cuda", pipeline.cuda_ordinal,
+                                    np.float32,
+                                    [1, 3, self.input_size, self.input_size],
+                                    pipeline.blob_ptr)
+                self._io.bind_output(self._out_name)
+
+    def _pmsg(self, msg):
+        _notify(self._progress, msg)
+
+    def _setup_gpu_out(self, pipeline):
+        """输出绑定GPU显存+编译过滤内核。e2e输出行数少无需过滤，直接CPU路径"""
+        if self.layout not in ("v8", "v5"):
+            raise RuntimeError(f"布局{self.layout}输出行数少，无需GPU过滤")
+        shape = getattr(self, "_out_shape", None)
+        if not shape or len(shape) != 3:
+            raise RuntimeError("输出形状未知")
+        if self.layout == "v8":
+            n, c = int(shape[2]), int(shape[1])
+        else:
+            n, c = int(shape[1]), int(shape[2])
+        nc = c - (4 if self.layout == "v8" else 5)
+        if n <= 0 or nc <= 0:
+            raise RuntimeError("输出形状异常")
+        from cuda.core import Device
+        d = Device(pipeline.cuda_ordinal)
+        d.set_current()
+        if getattr(self, "_out_n", 0) != n or getattr(self, "_ort_out_buf", None) is None:
+            self._out_n = n
+            self._out_nc = nc
+            self._ort_out_buf = d.allocate(c * n * 4)   # ORT全量输出（留在显存）
+            self._out_buf = d.allocate(6 * n * 4)       # 过滤压缩行[?,6]
+            self._cnt_buf = d.allocate(4)               # 压缩行数int32
+        self._io.bind_output(self._out_name, "cuda", pipeline.cuda_ordinal,
+                             np.float32, [int(x) for x in shape],
+                             int(self._ort_out_buf.handle))
+        self._compile_filter(pipeline)
+
+    def _compile_filter(self, pipeline):
+        """编译conf阈值过滤内核（conf被GUI实时调整时按新值重编译，低频操作）"""
+        from cuda.core import Device, Program, ProgramOptions, LaunchConfig
+        d = Device(pipeline.cuda_ordinal)
+        d.set_current()
+        cc = getattr(d, "compute_capability", (8, 6))
+        arch = f"compute_{cc[0] * 10 + cc[1]}" if isinstance(cc, (tuple, list)) else f"compute_{cc}"
+        n, nc = self._out_n, self._out_nc
+        if self.layout == "v8":
+            src = f"""
+extern "C" __global__ void filter_rows(const float* in, float* out, int* cnt) {{
+    const int N = {n}, NC = {nc};
+    const float CONF = {float(self.conf):.6f}f;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    float best = -1.0f; int bc = 0;
+    for (int c = 0; c < NC; ++c) {{
+        float s = in[(4 + c) * N + i];
+        if (s > best) {{ best = s; bc = c; }}
+    }}
+    if (best < CONF) return;
+    int j = atomicAdd(cnt, 1);
+    float cx = in[i], cy = in[N + i], w = in[2 * N + i], h = in[3 * N + i];
+    float* o = out + j * 6;
+    o[0] = cx - w * 0.5f; o[1] = cy - h * 0.5f;
+    o[2] = cx + w * 0.5f; o[3] = cy + h * 0.5f;
+    o[4] = best; o[5] = (float)bc;
+}}
+"""
+        else:
+            src = f"""
+extern "C" __global__ void filter_rows(const float* in, float* out, int* cnt) {{
+    const int N = {n}, C = {nc + 5}, NC = {nc};
+    const float CONF = {float(self.conf):.6f}f;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    const float* row = in + i * C;
+    const float obj = row[4];
+    float best = -1.0f; int bc = 0;
+    for (int c = 0; c < NC; ++c) {{
+        float s = row[5 + c] * obj;
+        if (s > best) {{ best = s; bc = c; }}
+    }}
+    if (best < CONF) return;
+    int j = atomicAdd(cnt, 1);
+    float* o = out + j * 6;
+    o[0] = row[0] - row[2] * 0.5f; o[1] = row[1] - row[3] * 0.5f;
+    o[2] = row[0] + row[2] * 0.5f; o[3] = row[1] + row[3] * 0.5f;
+    o[4] = best; o[5] = (float)bc;
+}}
+"""
+        prog = Program(src, code_type="c++", options=ProgramOptions(arch=arch))
+        mod = prog.compile("ptx")
+        self._filter_kernel = mod.get_kernel("filter_rows")
+        self._filter_lc = LaunchConfig(grid=((n + 255) // 256,), block=256)
+        self._filter_conf = float(self.conf)
+
+    def _disable_gpu_out(self, pipeline, reason):
+        """GPU输出路径故障：本次会话永久回退CPU输出并重绑IOBinding"""
+        self._gpu_out_failed = True
+        self._gpu_out = False
+        self._pmsg(f"[推理] GPU输出过滤停用（{reason}），回退CPU输出路径")
+        try:
+            self._setup_gpu_io(pipeline)
+        except Exception:
+            pass
+
+    def _read_gpu_out(self):
+        """读回过滤结果：count D2H + 压缩行D2H，返回np.float32 [m,6]或None"""
+        rt = self.pipeline._rt
+        rc = rt.cudaDeviceSynchronize()
+        rc = rc[0] if isinstance(rc, tuple) else rc
+        if rc != 0:
+            raise RuntimeError(f"cudaDeviceSynchronize失败 {rc}")
+        n = self._out_n
+        cnt = ctypes.c_int(0)
+        res = rt.cudaMemcpy(ctypes.addressof(cnt), int(self._cnt_buf.handle), 4,
+                            rt.cudaMemcpyKind.cudaMemcpyDeviceToHost)
+        rc = res[0] if isinstance(res, tuple) else res
+        if rc != 0:
+            raise RuntimeError(f"count D2H失败 cudaError {rc}")
+        m = min(max(int(cnt.value), 0), n)
+        if m == 0:
+            return None
+        if getattr(self, "_gpu_rows", None) is None or self._gpu_rows.size < 6 * n:
+            self._gpu_rows = np.empty(6 * n, np.float32)
+        rows = self._gpu_rows[:6 * m]
+        res = rt.cudaMemcpy(rows.ctypes.data, int(self._out_buf.handle),
+                            6 * m * 4, rt.cudaMemcpyKind.cudaMemcpyDeviceToHost)
+        rc = res[0] if isinstance(res, tuple) else res
+        if rc != 0:
+            raise RuntimeError(f"rows D2H失败 cudaError {rc}")
+        return rows.reshape(m, 6)
+
+    def _decode_gpu_rows(self, rows, iw, ih):
+        """GPU过滤后的压缩行[x1,y1,x2,y2,conf,cls]→NMS→区域坐标（px=py=0,
+        r=iw/input_size；捕获区域与模型输入一致时r=1.0）"""
+        if rows is None:
+            return []
+        boxes = np.ascontiguousarray(rows[:, :4])
+        confs = np.ascontiguousarray(rows[:, 4])
+        clss = rows[:, 5].astype(np.int32)
+        return self._nms(boxes, confs, clss, iw, ih, 0, 0, iw / self.input_size)
     def infer_gpu(self, pipeline):
         """零拷贝推理：管线纹理 -> NVRTC预处理(blob显存) -> TRT IOBinding -> 解码
         仅在画面更新(新帧)时调用——重复帧由引擎直接复用上次结果，不再进本函数"""
@@ -338,15 +490,37 @@ class Detector:
         ts = time.perf_counter()
         pipeline.stage()             # Map/线性化/预处理内核/同步 -> blob就绪
         seg["stage"] = 0.9 * seg["stage"] + 0.1 * (time.perf_counter() - ts) * 1000
+        if self._gpu_out and self.conf != self._filter_conf:
+            # conf被GUI调整：过滤内核阈值是编译期常量，按新值重编译（低频操作）
+            try:
+                self._compile_filter(pipeline)
+            except Exception as e:
+                self._disable_gpu_out(pipeline, "conf更新重编译失败:%s" % e)
         tr = time.perf_counter()
         self.sess.run_with_iobinding(self._io)
         seg["run"] = 0.9 * seg["run"] + 0.1 * (time.perf_counter() - tr) * 1000
-        tc = time.perf_counter()
-        out = self._io.copy_outputs_to_cpu()[0]
-        seg["copy"] = 0.9 * seg["copy"] + 0.1 * (time.perf_counter() - tc) * 1000
-        td = time.perf_counter()
-        dets = self._decode_out(out, pipeline._w, pipeline._h)
-        seg["dec"] = 0.9 * seg["dec"] + 0.1 * (time.perf_counter() - td) * 1000
+        dets = None
+        if self._gpu_out:
+            try:
+                pl = self.pipeline
+                pl._launch(pl._stream, self._filter_lc, self._filter_kernel,
+                           self._ort_out_buf, self._out_buf, self._cnt_buf)
+                tc = time.perf_counter()
+                rows = self._read_gpu_out()
+                seg["copy"] = 0.9 * seg["copy"] + 0.1 * (time.perf_counter() - tc) * 1000
+                td = time.perf_counter()
+                dets = self._decode_gpu_rows(rows, pipeline._w, pipeline._h)
+                seg["dec"] = 0.9 * seg["dec"] + 0.1 * (time.perf_counter() - td) * 1000
+            except Exception as e:
+                self._disable_gpu_out(pipeline, e)
+                dets = None
+        if dets is None:
+            tc = time.perf_counter()
+            out = self._io.copy_outputs_to_cpu()[0]
+            seg["copy"] = 0.9 * seg["copy"] + 0.1 * (time.perf_counter() - tc) * 1000
+            td = time.perf_counter()
+            dets = self._decode_out(out, pipeline._w, pipeline._h)
+            seg["dec"] = 0.9 * seg["dec"] + 0.1 * (time.perf_counter() - td) * 1000
         return dets, (time.perf_counter() - t0) * 1000
     def _decode_out(self, out, iw, ih):
         dets = []
@@ -361,61 +535,77 @@ class Detector:
                 dets = self._decode_v5(rows, iw, ih, px, py, r)
         return dets
     def _decode_e2e(self, rows, iw, ih, px, py, r):
+        """端到端输出[?,6+]：向量化过滤+坐标映射（输出行数少，无需GPU过滤）"""
         result = []
         if rows.size == 0:
             return result
         if np.median(rows[:, 2] - rows[:, 0]) <= 0:
-            cx, cy, bw, bh = rows[:, 0], rows[:, 1], rows[:, 2], rows[:, 3]
-            x1, y1, x2, y2 = cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2
+            x1 = rows[:, 0] - rows[:, 2] / 2.0
+            y1 = rows[:, 1] - rows[:, 3] / 2.0
+            x2 = rows[:, 0] + rows[:, 2] / 2.0
+            y2 = rows[:, 1] + rows[:, 3] / 2.0
         else:
             x1, y1, x2, y2 = rows[:, 0], rows[:, 1], rows[:, 2], rows[:, 3]
         conf = rows[:, 4]
         cls = rows[:, 5] if rows.shape[1] >= 6 else np.zeros(len(rows))
-        for i in np.where(conf >= self.conf)[0]:
-            self._push(result, x1[i], y1[i], x2[i], y2[i], conf[i], cls[i], iw, ih, px, py, r)
+        idx = np.nonzero(conf >= self.conf)[0]
+        if idx.size == 0:
+            return result
+        gx1 = np.clip((x1[idx] - px) / r, 0.0, iw)
+        gy1 = np.clip((y1[idx] - py) / r, 0.0, ih)
+        gx2 = np.clip((x2[idx] - px) / r, 0.0, iw)
+        gy2 = np.clip((y2[idx] - py) / r, 0.0, ih)
+        ok = (gx2 - gx1 >= 2.0) & (gy2 - gy1 >= 2.0)
+        for k in np.nonzero(ok)[0]:
+            result.append([float(gx1[k]), float(gy1[k]), float(gx2[k]),
+                           float(gy2[k]), float(conf[idx[k]]), int(cls[idx[k]])])
         return result
     def _decode_v8(self, rows, iw, ih, px, py, r):
-        """v8/v11/v12: [4+nc, anchors]，cx,cy,w,h + 每类分数"""
-        nc = rows.shape[0] - 4
-        if nc <= 0:
+        """v8/v11/v12: [4+nc, anchors]，向量化解码：argmax/max/掩码一次完成，
+        仅对过conf阈值的少量候选构造框（旧实现逐anchor Python循环）"""
+        if rows.shape[0] <= 4:
             return []
-        scores = rows[4:].max(axis=0)
-        cls_ids = rows[4:].argmax(axis=0)
-        boxes = []
-        confs = []
-        clss = []
-        for i in np.where(scores >= self.conf)[0]:
-            cx, cy, bw, bh = rows[0, i], rows[1, i], rows[2, i], rows[3, i]
-            boxes.append([cx - bw / 2, cy - bh / 2, bw, bh])
-            confs.append(float(scores[i]))
-            clss.append(int(cls_ids[i]))
-        return self._nms(boxes, confs, clss, iw, ih, px, py, r)
+        scores_all = rows[4:]
+        cls_ids = scores_all.argmax(axis=0)
+        scores = scores_all.max(axis=0)
+        idx = np.nonzero(scores >= self.conf)[0]
+        if idx.size == 0:
+            return []
+        cx, cy, bw, bh = rows[0, idx], rows[1, idx], rows[2, idx], rows[3, idx]
+        boxes = np.stack([cx - bw * 0.5, cy - bh * 0.5, bw, bh], axis=1)
+        return self._nms(boxes, scores[idx], cls_ids[idx], iw, ih, px, py, r)
     def _decode_v5(self, rows, iw, ih, px, py, r):
-        """v5: [anchors, 5+nc]，cx,cy,w,h,obj + 每类分数(需乘obj)"""
-        nc = rows.shape[1] - 5
-        if nc <= 0:
+        """v5: [anchors, 5+nc]，obj*cls分数，向量化解码（同v8）"""
+        if rows.shape[1] <= 5:
             return []
-        obj = rows[:, 4]
-        scores_all = rows[:, 5:] * obj[:, None]
-        scores = scores_all.max(axis=1)
+        scores_all = rows[:, 5:] * rows[:, 4:5]
         cls_ids = scores_all.argmax(axis=1)
-        boxes = []
-        confs = []
-        clss = []
-        for i in np.where(scores >= self.conf)[0]:
-            cx, cy, bw, bh = rows[i, 0], rows[i, 1], rows[i, 2], rows[i, 3]
-            boxes.append([cx - bw / 2, cy - bh / 2, bw, bh])
-            confs.append(float(scores[i]))
-            clss.append(int(cls_ids[i]))
-        return self._nms(boxes, confs, clss, iw, ih, px, py, r)
+        scores = scores_all.max(axis=1)
+        idx = np.nonzero(scores >= self.conf)[0]
+        if idx.size == 0:
+            return []
+        cx, cy, bw, bh = rows[idx, 0], rows[idx, 1], rows[idx, 2], rows[idx, 3]
+        boxes = np.stack([cx - bw * 0.5, cy - bh * 0.5, bw, bh], axis=1)
+        return self._nms(boxes, scores[idx], cls_ids[idx], iw, ih, px, py, r)
     def _nms(self, boxes, confs, clss, iw, ih, px, py, r):
-        keep = cv2.dnn.NMSBoxes(boxes, confs, self.conf, self.nms_iou)
+        """NMS：只对过conf阈值的少量候选执行（boxes np.float32 [N,4]=x,y,w,h）"""
+        boxes = np.asarray(boxes, np.float32)
+        confs_l = [float(c) for c in np.asarray(confs).ravel()]
+        boxes_l = [tuple(map(float, b)) for b in boxes]
+        keep = cv2.dnn.NMSBoxes(boxes_l, confs_l, self.conf, self.nms_iou)
         result = []
         if len(keep) == 0:
             return result
-        for idx in np.array(keep).flatten():
-            bx, by, bw, bh = boxes[idx]
-            self._push(result, bx, by, bx + bw, by + bh, confs[idx], clss[idx], iw, ih, px, py, r)
+        keep = np.asarray(keep).flatten()
+        bx, by, bw, bh = boxes[keep, 0], boxes[keep, 1], boxes[keep, 2], boxes[keep, 3]
+        gx1 = np.clip((bx - px) / r, 0.0, iw)
+        gy1 = np.clip((by - py) / r, 0.0, ih)
+        gx2 = np.clip((bx + bw - px) / r, 0.0, iw)
+        gy2 = np.clip((by + bh - py) / r, 0.0, ih)
+        ok = (gx2 - gx1 >= 2.0) & (gy2 - gy1 >= 2.0)
+        for k in np.nonzero(ok)[0]:
+            result.append([float(gx1[k]), float(gy1[k]), float(gx2[k]),
+                           float(gy2[k]), float(confs_l[keep[k]]), int(clss[keep[k]])])
         return result
     def _push(self, result, x1, y1, x2, y2, conf, cls, iw, ih, px, py, r):
         gx1 = max(0, min(iw, (x1 - px) / r))
