@@ -213,11 +213,20 @@ class Detector:
             _p("[推理] 使用CUDA创建推理会话...")
             cuda_opts = {"cudnn_conv_algo_search": "EXHAUSTIVE", "do_copy_in_default_stream": "1",
                          "device_id": str(did)}
+            try:
+                self.sess = ort.InferenceSession(model_path, self.so,
+                                                 providers=[("CUDAExecutionProvider", cuda_opts)])
+            except Exception as cuda_err:
+                _p(f"[推理] CUDA不可用({cuda_err})——尝试DirectML（AMD/Intel显卡）...")
+        if self.sess is None and "DmlExecutionProvider" in avail:
+            _p("[推理] 使用DirectML创建推理会话（AMD/Intel/NVIDIA通用GPU）...")
             self.sess = ort.InferenceSession(model_path, self.so,
-                                             providers=[("CUDAExecutionProvider", cuda_opts)])
+                                             providers=["DmlExecutionProvider"])
+            _p("[推理] DirectML已生效——性能低于TensorRT/CUDA，建议NVIDIA用户安装onnxruntime-gpu以获得最佳速度")
         if self.sess.get_providers()[0] == "CPUExecutionProvider":
             raise RuntimeError("GPU初始化失败：本软件强制使用GPU推理，禁止CPU回退。"
-                               "请检查NVIDIA显卡驱动与CUDA环境后重启")
+                               "NVIDIA用户请安装onnxruntime-gpu并检查CUDA驱动；"
+                               "AMD/Intel用户请安装onnxruntime-directml后重启")
         self.provider = self.sess.get_providers()[0]
         self.inp_name = self.sess.get_inputs()[0].name
         # 模型输入尺寸（捕获区域必须与之一致——模型按该尺度训练）
@@ -249,7 +258,9 @@ class Detector:
         elif self.layout == "v5" and not self.names:
             self.names = {i: f"类别{i}" for i in range(out.shape[2] - 5)}
         dev = {"TensorrtExecutionProvider": "GPU (TensorRT FP16)",
-               "CUDAExecutionProvider": "GPU (CUDA)", "CPUExecutionProvider": "CPU"}.get(self.provider, self.provider)
+               "CUDAExecutionProvider": "GPU (CUDA)",
+               "DmlExecutionProvider": "GPU (DirectML)",
+               "CPUExecutionProvider": "CPU"}.get(self.provider, self.provider)
         _p(f"[推理] 模型加载完成：{self.family}，类别数 {len(self.names)}，设备 {dev}")
         # 复用预处理缓冲：避免每帧分配/拷贝（三通道strided直填一次完成BGR→RGB+转置+float32）
         self._blob = np.empty((1, 3, self.input_size, self.input_size), np.float32)

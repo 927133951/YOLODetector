@@ -16,7 +16,7 @@ class TargetTracker:
     """
 
     def __init__(self, iou_gate=0.25, dist_gate=80.0, vel_alpha=0.5,
-                 max_pred_px=60.0, max_pred_t=0.05, min_pred_t=0.005):
+                 max_pred_px=60.0, max_pred_t=0.08, min_pred_t=0.005):
         self.iou_gate = iou_gate        # IoU续锁门槛：低于此值视为目标已变化
         self.dist_gate = dist_gate      # 中心距迟滞(px)：IoU退化时（框基本错开）的回退判定
         self.vel_alpha = vel_alpha      # 速度EMA旧值权重（0.5=新旧各半）
@@ -103,14 +103,15 @@ class TargetTracker:
         self.ts = now
         self.lock_box = list(best)
 
-    def predict_offset(self, enabled=True, fps=0.0, infer_ms=0.0):
+    def predict_offset(self, enabled=True, fps=0.0, infer_ms=0.0, extra_ms=0.0):
         """端到端延迟预测补偿：捕获→推理→移动→游戏渲染反馈的滞后期间目标
         会继续移动。按"1帧间隔+推理EMA耗时"外推目标位移(px)。
         位移clamp max_pred_px防速度估计毛刺甩枪；enabled=False返回(0,0)"""
         if not enabled:
             return 0.0, 0.0
         t = min(self.max_pred_t,
-                max(self.min_pred_t, 1.0 / max(fps, 30.0) + infer_ms / 1000.0))
+                max(self.min_pred_t,
+                    1.0 / max(fps, 30.0) + infer_ms / 1000.0 + extra_ms / 1000.0))
         dx, dy = self.vel[0] * t, self.vel[1] * t
         mag = (dx * dx + dy * dy) ** 0.5
         if mag > self.max_pred_px:

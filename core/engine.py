@@ -643,13 +643,18 @@ class Engine:
                         and self._window_ok()
                         and not self._calibrating)
             if dets:
-                fov = float(self.cfg.get("fov_radius", 0.0) or 0.0)
+                fov = float(self.cfg.get("snap_fov_radius" if snapping else "fov_radius", 0.0) or 0.0)
                 if fov > 0:
                     dets = [d for d in dets
                             if ((d[0] + d[2]) / 2.0 - w_ / 2.0) ** 2
                             + ((d[1] + d[3]) / 2.0 - h_ / 2.0) ** 2 <= fov * fov]
+                if snapping:
+                    sconf = float(self.cfg.get("snap_conf", 0.0) or 0.0)
+                    if sconf > 0:
+                        dets = [d for d in dets if d[4] >= sconf]
             if dets:
-                if self.cfg.get("strategy", "最近中心") == "最高置信度":
+                strat = self.cfg.get("snap_strategy" if snapping else "strategy", "最近中心")
+                if strat == "最高置信度":
                     best = max(dets, key=lambda d: d[4])
                 else:
                     # 目标连续性/选择逻辑在 core/tracker.py（IoU匹配→中心距
@@ -663,15 +668,16 @@ class Engine:
                         _sdx = _tp[0] - w_ / 2.0
                         _sdy = _tp[1] - h_ / 2.0
                         sticky = (_sdx * _sdx + _sdy * _sdy) \
-                            < float(self.cfg.get("lock_radius", 15.0)) ** 2
+                            < float(self.cfg.get("snap_lock_radius" if snapping else "lock_radius", 15.0)) ** 2
                     best = self._tracker.select(dets, w_, h_, sticky=sticky)
                 self._miss = 0   # 重新检出：漏检容忍计数归零
                 # 跟踪状态（速度EMA/锁定框/预测偏移）在 core/tracker.py 维护
                 self._tracker.update(best, now)
                 dxp, dyp = self._tracker.predict_offset(
-                    enabled=bool(self.cfg.get("aim_predict", True)),
+                    enabled=bool(self.cfg.get("snap_aim_predict" if snapping else "aim_predict", True)),
                     fps=self._nfps or self.fps,
-                    infer_ms=getattr(self, "_infer_ema", 0.0))
+                    infer_ms=getattr(self, "_infer_ema", 0.0),
+                    extra_ms=float(self.cfg.get("predict_extra_ms", 16.0) or 0.0))
                 # 跟随点Y偏移：-0.5=框顶 0=中心 +0.5=框底
                 off = max(-0.5, min(0.5, float(self.cfg.get("aim_offset_y", 0.0) or 0.0)))
                 bx = (best[0] + best[2]) / 2.0 + dxp
@@ -679,8 +685,8 @@ class Engine:
                 ex, ey = bx - w_ / 2.0, by - h_ / 2.0
                 dist = (ex * ex + ey * ey) ** 0.5
                 self.target_err = dist
-                self.lock_flag = (aiming or snapping) \
-                    and dist < float(self.cfg.get("lock_radius", 15.0))
+                lr = float(self.cfg.get("snap_lock_radius" if snapping else "lock_radius", 15.0))
+                self.lock_flag = (aiming or snapping) and dist < lr
                 self.state = ("跟随已关闭" if not self.aim_enabled
                               else "瞬狙中" if snapping
                               else "已跟随" if self.lock_flag
@@ -691,8 +697,8 @@ class Engine:
                 # 玩家拉拽/目标移动不回摆（50ms后解除跟随拉回=磁吸）。
                 # 单帧幅度判据不可行：±3px抖动的帧间差与玩家轻挪幅度重叠，
                 # 无论阈值多少都会误伤（v2实测：burst误触发26/110帧晃动回归）
-                dz = float(self.cfg.get("deadzone", 2.0))
-                if not (aiming and dist < float(self.cfg.get("lock_radius", 15.0)) * 4):
+                dz = float(self.cfg.get("snap_deadzone" if snapping else "deadzone", 2.0))
+                if not (aiming and dist < lr * 4):
                     self._lock_hold = False   # 未按键或误差远离：保持态必然解除
                     self._hold_pending = 0
                 if dist < dz:
@@ -744,7 +750,10 @@ class Engine:
                     else:
                         sc = min(ag, spd_cap)
                         if on_cool:
-                            sc = min(sc, 0.45)   # 开枪后坐跳动期温和吸附
+                            sc = 0.0   # 开枪后坐恢复期完全冻结移动——
+                                       # 游戏后坐恢复本身在回拉准星，
+                                       # 我们再修误差=两个力对着拉=晃动。
+                                       # 让后坐走完，冷却结束再重新吸附。
                         dxm, dym = ex * sc / k_gain, ey * sc / k_gain
                         if self.cfg.get("invert_y"):
                             dym = -dym

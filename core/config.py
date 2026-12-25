@@ -82,6 +82,13 @@ DEFAULTS = {
     "snap_speed": 1.0,           # 瞬狙速度：吸附步长占误差比例上限(0.2~1.0)，与K平衡调
     "snap_offset_y": -0.5,       # 瞬狙瞄点Y：-0.5框顶(爆头线,默认) 0中心 +0.5框底，独立于跟随
     "snap_interval_ms": 400.0,   # 瞬狙开枪冷却间隔(ms)，0=无间隔
+    "snap_fov_radius": 0.0,     # 瞬狙FOV(px)：仅准星该半径内目标可选，独立于跟随fov_radius
+    "snap_strategy": "最近中心", # 瞬狙目标选择：最近中心/最高置信度，独立于跟随strategy
+    "snap_lock_radius": 15.0,   # 瞬狙锁定判定(px)：状态显示LOCKED阈值，独立于跟随lock_radius
+    "snap_deadzone": 2.0,       # 瞬狙锁定保持死区(px)，独立于跟随deadzone
+    "snap_conf": 0.0,           # 瞬狙检测置信度阈值(0=用全局conf)，>=时过滤低置信度检测
+    "snap_aim_predict": True,   # 瞬狙目标速度预测，独立于跟随aim_predict
+    "predict_extra_ms": 16.0,   # 预测额外补偿(ms)：游戏渲染+显示器延迟（60fps≈16, 144fps≈7, 240fps≈4）
     "trigger_enabled": False,    # 触发辅助（自动开枪）开关
     "trigger_name": "未设置",     # 触发辅助按键名
     "trigger_vk": 0,             # 触发辅助按键VK码

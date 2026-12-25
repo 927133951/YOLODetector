@@ -650,6 +650,24 @@ class App:
         self._tip(pk, "速度预测补偿：按目标速度外推「1帧间隔+推理耗时」的位移，\n"
                       "高速横移目标不再滞后。目标急停/急转时可能轻微过冲，\n"
                       "关闭=纯跟随当前帧位置。")
+        self.pex_lbl = tk.Label(prf, text="预测补偿", bg=self.panel, fg=self.fg,
+                                font=self.f9)
+        self.pex_lbl.pack(side="left", padx=(16, 6))
+        self.pex_var = tk.DoubleVar(value=float(self.engine.cfg.get("predict_extra_ms", 16.0)))
+        self.pex_scale = tk.Scale(prf, variable=self.pex_var, from_=0, to=50,
+                                  resolution=2, orient="horizontal", length=110,
+                                  bg=self.panel, fg=self.fg, highlightthickness=0,
+                                  troughcolor="#2a2f3a", bd=0, showvalue=True,
+                                  font=self.f8,
+                                  command=lambda v: self.engine.update_cfg("predict_extra_ms", float(v)))
+        self.pex_scale.pack(side="left", padx=(0, 6))
+        self._tip(self.pex_lbl, "预测补偿(ms)：额外补偿游戏渲染+显示器延迟。\n"
+                                "60fps游戏/60Hz屏≈16-32；144fps≈7-14；240fps≈4-8。\n"
+                                "调太大目标急停时会甩过头，调小滞后。")
+        self._tip(self.pex_scale, "预测补偿(ms)：额外补偿游戏渲染+显示器延迟。\n"
+                                  "60fps游戏/60Hz屏≈16-32；144fps≈7-14；240fps≈4-8。\n"
+                                  "调太大目标急停时会甩过头，调小滞后。")
+        self._param_vars["predict_extra_ms"] = self.pex_var
         # —— 瞬狙辅助：开关+热键+间隔+增益K同模块，关闭时隐藏参数 ——
         snf = tk.Frame(p4, bg=self.panel)
         snf.grid(row=12, column=0, columnspan=4, sticky="w", padx=14, pady=2)
@@ -752,6 +770,67 @@ class App:
                                  "-0.5=框顶(爆头线，默认)，0=框中心，+0.5=框底。\n"
                                  "独立于跟随的「跟随点Y偏移」。")
         self._param_vars["snap_offset_y"] = self.so_var
+        # —— 瞬狙独立检测/选择参数（与跟随完全隔离，改跟随不影响瞬狙）——
+        snr4 = tk.Frame(snf, bg=self.panel)
+        snr4.pack(side="top", anchor="w")
+        self.sfl_lbl = tk.Label(snr4, text="瞬狙FOV", bg=self.panel, fg=self.fg,
+                                font=self.f9)
+        self.sfl_lbl.pack(side="left", padx=(0, 6))
+        self.sfl_var = tk.DoubleVar(value=float(self.engine.cfg.get("snap_fov_radius", 0.0)))
+        self.sfl_scale = tk.Scale(snr4, variable=self.sfl_var, from_=0, to=400,
+                                  resolution=10, orient="horizontal", length=110,
+                                  bg=self.panel, fg=self.fg, highlightthickness=0,
+                                  troughcolor="#2a2f3a", bd=0, showvalue=True,
+                                  font=self.f8,
+                                  command=lambda v: self.engine.update_cfg("snap_fov_radius", float(v)))
+        self.sfl_scale.pack(side="left", padx=(0, 6))
+        self._tip(self.sfl_lbl, "瞬狙FOV(px)：瞬狙模式下仅准星该半径内目标可选。\n"
+                                "0=不限。独立于跟随的「FOV范围」。")
+        self._tip(self.sfl_scale, "瞬狙FOV(px)：瞬狙模式下仅准星该半径内目标可选。\n"
+                                  "0=不限。独立于跟随的「FOV范围」。")
+        self._param_vars["snap_fov_radius"] = self.sfl_var
+        self.scp_lbl = tk.Label(snr4, text="瞬狙置信度", bg=self.panel, fg=self.fg,
+                                font=self.f9)
+        self.scp_lbl.pack(side="left", padx=(16, 6))
+        self.scp_var = tk.DoubleVar(value=float(self.engine.cfg.get("snap_conf", 0.0)))
+        self.scp_scale = tk.Scale(snr4, variable=self.scp_var, from_=0, to=0.95,
+                                  resolution=0.05, orient="horizontal", length=110,
+                                  bg=self.panel, fg=self.fg, highlightthickness=0,
+                                  troughcolor="#2a2f3a", bd=0, showvalue=True,
+                                  font=self.f8,
+                                  command=lambda v: self.engine.update_cfg("snap_conf", float(v)))
+        self.scp_scale.pack(side="left", padx=(0, 6))
+        self._tip(self.scp_lbl, "瞬狙置信度：瞬狙模式下的最低检测置信度。\n"
+                                "0=用全局置信度。设高可过滤误检（狙不能容忍空枪）。")
+        self._tip(self.scp_scale, "瞬狙置信度：瞬狙模式下的最低检测置信度。\n"
+                                  "0=用全局置信度。设高可过滤误检（狙不能容忍空枪）。")
+        self._param_vars["snap_conf"] = self.scp_var
+        snr5 = tk.Frame(snf, bg=self.panel)
+        snr5.pack(side="top", anchor="w")
+        self.sst_lbl = tk.Label(snr5, text="瞬狙策略", bg=self.panel, fg=self.fg,
+                                font=self.f9)
+        self.sst_lbl.pack(side="left", padx=(0, 6))
+        self.sst_var = tk.StringVar(value=str(self.engine.cfg.get("snap_strategy", "最近中心")))
+        self.sst_cb = ttk.Combobox(snr5, textvariable=self.sst_var,
+                                   values=("最近中心", "最高置信度"), width=10,
+                                   state="readonly", font=self.f9)
+        self.sst_cb.pack(side="left", padx=(0, 6))
+        self._tip(self.sst_cb, "瞬狙目标选择策略：独立于跟随策略。\n"
+                               "最近中心=离准星最近的优先；最高置信度=检测框最实的优先。")
+        self.sst_cb.bind("<<ComboboxSelected>>",
+                         lambda e: self.engine.update_cfg("snap_strategy", self.sst_var.get()))
+        self._param_vars["snap_strategy"] = self.sst_var
+        self.sap_var = tk.BooleanVar(value=bool(self.engine.cfg.get("snap_aim_predict", True)))
+        sap = tk.Checkbutton(snr5, text="瞬狙预测", variable=self.sap_var,
+                             bg=self.panel, fg=self.fg, selectcolor="#22262e",
+                             activebackground=self.panel, activeforeground=self.fg,
+                             highlightthickness=0, bd=0, font=self.f9,
+                             command=lambda: self.engine.update_cfg("snap_aim_predict", self.sap_var.get()))
+        self._snap_predict_widget = sap
+        sap.pack(side="left", padx=(10, 0))
+        self._tip(sap, "瞬狙速度预测：独立于跟随的「速度预测补偿」。\n"
+                       "瞬狙目标多为横移方向，预测可补偿吸附延迟。")
+        self._param_vars["snap_aim_predict"] = self.sap_var
         self._snap_toggle()
         # —— 启动与状态 ——
         p5 = self._panel()
@@ -1258,6 +1337,15 @@ class App:
             self.sp_scale.pack(side="left", padx=(0, 6))
             self.so_lbl.pack(side="left", padx=(0, 6))
             self.so_scale.pack(side="left", padx=(0, 6))
+            if hasattr(self, "sfl_lbl"):
+                self.sfl_lbl.pack(side="left", padx=(0, 6))
+                self.sfl_scale.pack(side="left", padx=(0, 6))
+                self.scp_lbl.pack(side="left", padx=(16, 6))
+                self.scp_scale.pack(side="left", padx=(0, 6))
+                self.sst_lbl.pack(side="left", padx=(0, 6))
+                self.sst_cb.pack(side="left", padx=(0, 6))
+                sap_widget = self._snap_predict_widget
+                sap_widget.pack(side="left", padx=(10, 0))
         else:
             self.sn_cb.pack_forget()
             self.sn_lbl.pack_forget()
@@ -1268,6 +1356,15 @@ class App:
             self.sp_scale.pack_forget()
             self.so_lbl.pack_forget()
             self.so_scale.pack_forget()
+            if hasattr(self, "sfl_lbl"):
+                self.sfl_lbl.pack_forget()
+                self.sfl_scale.pack_forget()
+                self.scp_lbl.pack_forget()
+                self.scp_scale.pack_forget()
+                self.sst_lbl.pack_forget()
+                self.sst_cb.pack_forget()
+                sap_widget = self._snap_predict_widget
+                sap_widget.pack_forget()
     def _prof_refresh(self, *a):
         self.prof_cb.configure(values=cfg.list_profiles())
     def _prof_save(self):
@@ -1325,6 +1422,10 @@ class App:
             self.snap_var.set(bool(c.get("snap_enabled", False)))
             self.snap_hk_var.set(str(c.get("snap_name", "未设置")))
             self._snap_toggle()
+            if hasattr(self, "sst_var"):
+                self.sst_var.set(str(c.get("snap_strategy", "最近中心")))
+            if hasattr(self, "sap_var"):
+                self.sap_var.set(bool(c.get("snap_aim_predict", True)))
             self.aim_pred_var.set(bool(c.get("aim_predict", True)))
             self.cap_scale_var.set(f"{float(c.get('capture_scale', 1.0)):.1f}x")
             self.dx_var.set(int(c.get("crosshair_dx", 0)))
