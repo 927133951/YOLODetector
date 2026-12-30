@@ -57,7 +57,10 @@ DEFAULTS = {
     "conf": 0.45, "capture_size": 640, "detect_fps": 240,
     "selected_classes": None,
     "hotkey_name": "鼠标侧键X2",
-    "vk": 0x06, "panic_name": "End", "panic_vk": 0x23,
+    "vk": 0x06,
+    "hotkey2_name": "未设置",     # 触发热键2：与热键1任一按下即触发跟随（腰射双键需求）
+    "vk2": 0,
+    "panic_name": "End", "panic_vk": 0x23,
     "aim_enable_name": "F8", "aim_enable_vk": 0x77,
     "nms_iou": 0.45, "crosshair_dx": 0, "crosshair_dy": 0,
     "monitor": None, "win_filter": "", "anti_capture": True,
@@ -70,7 +73,8 @@ DEFAULTS = {
     "aim_offset_y": 0.0,         # 跟随点Y偏移：-0.5框顶 0中心 +0.5框底
     "aim_predict": True,         # 目标速度预测补偿端到端延迟（高速目标不滞后）；False=关闭
     "capture_scale": 1.0,        # FOV倍率：捕获区域=模型输入×scale(1~4)。>1时GPU双线性缩放后推理
-    "aim_speed": 0.45,           # 鼠标速度：<1.0=每帧走误差百分比(平滑收敛)；1.0=直满(SendInput原生)。0.45=磁吸回弹与稳定平衡（K自动标定下不会过冲）
+    "aim_speed": 0.6,            # 鼠标速度：<1.0=每帧走误差百分比(平滑收敛)；1.0=直满(SendInput原生)。0.45实战偏肉（吸附弱反馈）→0.6
+    "aim_smooth": 0.6,           # 瞄点门控EMA(0~1)：帧间变化≤6px(静止框抖)才平滑压抖，大步(收敛/切换)不平滑防滞后震荡；0=关闭
     "sens_k": 1.0,               # 视角增益K：鼠标动1px时目标在屏幕反向移动的px数；步长=误差/K
     "deadzone": 2.0,             # 收尾死区(px)：距离小于该值不动
     "curve_enabled": True,       # 曲线平滑：鼠标沿贝塞尔弧线接近目标（拟人轨迹）
@@ -108,7 +112,7 @@ def load_settings():
 RESET_PARAMS = {
     "conf": 0.5, "nms_iou": 0.45, "detect_fps": 240,
     "strategy": "最近中心", "fov_radius": 0.0, "lock_radius": 15.0,
-    "aim_offset_y": 0.0, "aim_speed": 0.45, "deadzone": 2.0, "sens_k": 1.0,
+    "aim_offset_y": 0.0, "aim_speed": 0.6, "aim_smooth": 0.6, "deadzone": 2.0, "sens_k": 1.0,
     "curve_enabled": True, "curve_strength": 0.18,
     "trigger_delay_ms": 50.0,
 }

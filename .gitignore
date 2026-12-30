@@ -11,6 +11,12 @@ logs/
 *.log
 cctools_settings.json
 
+# 模型二进制（78MB+，超仓库体量；用户自备放入 models/）
+models/
+
+# Windows 快捷方式（本地启动用）
+*.lnk
+
 # IDE
 .idea/
 .vscode/

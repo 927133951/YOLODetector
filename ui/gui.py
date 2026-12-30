@@ -111,6 +111,9 @@ TIP_TRIGGER = ("触发辅助（自动开枪）：勾选启用后，按住触发�
                "注意：不要与跟随/瞬狙热键设成同一个键。")
 TIP_HOTKEY = ("触发热键：按住该键时启用跟随辅助。\n"
               "可选预设键，或选'自定义'输入VK码(十进制，可查虚拟键码表)。")
+TIP_HOTKEY2 = ("触发热键2：与触发热键1任一按下即启用跟随辅助（双键绑定）。\n"
+               "腰射（不开镜直接打）玩家可分别设为鼠标左键和右键，两种打法都能触发。\n"
+               "选'未设置'停用该键。")
 TIP_PANIC = "紧急停止：推理中按下立即停止全部鼠标控制。\n失控时的保底手段，建议保持End。"
 TIP_AEN = "跟随辅助开关：按一下在'开启/关闭跟随辅助'之间切换。\n临时想手动操作时用，无需停止推理。"
 TIP_STRATEGY = ("目标策略：'最近中心'=跟随离准星最近的目标（AimYolo原生）；\n"
@@ -515,12 +518,31 @@ class App:
         self.vk_entry.bind("<KeyRelease>", self._vk_typed)
         tk.Label(hf, text="长按触发 · 选'自定义'后输入VK码(十进制)", bg=self.panel, fg=self.dim,
                  font=self.f9).pack(side="left", padx=(12, 0))
+        hk2_lbl = tk.Label(p4, text="触发热键2", bg=self.panel, fg=self.fg,
+                           font=self.f10)
+        hk2_lbl.grid(row=2, column=0, sticky="w", **pad)
+        self._tip(hk2_lbl, TIP_HOTKEY2)
+        hf2 = tk.Frame(p4, bg=self.panel)
+        hf2.grid(row=2, column=1, columnspan=3, sticky="w", **pad)
+        self.hotkey2_var = tk.StringVar(value=str(self.engine.cfg.get("hotkey2_name", "未设置")))
+        hk2_cb = ttk.Combobox(hf2, textvariable=self.hotkey2_var, values=HOTKEY_NAMES,
+                              state="readonly", width=14, font=self.f10)
+        hk2_cb.pack(side="left")
+        hk2_cb.bind("<<ComboboxSelected>>", self._hotkey2_changed)
+        self.vk2_entry = tk.Entry(hf2, width=6, bg="#22262e", fg=self.fg,
+                                  insertbackground=self.fg, relief="flat",
+                                  font=self.f9)
+        self.vk2_entry.insert(0, str(int(self.engine.cfg.get("vk2", 0) or 0)))
+        self.vk2_entry.pack(side="left", padx=(8, 0))
+        self.vk2_entry.bind("<KeyRelease>", self._vk2_typed)
+        tk.Label(hf2, text="双键绑定：与热键1任一按下即触发（腰射枪左右键都设），未设置=停用",
+                 bg=self.panel, fg=self.dim, font=self.f9).pack(side="left", padx=(12, 0))
         pk_lbl = tk.Label(p4, text="紧急停止", bg=self.panel, fg=self.fg,
                           font=self.f10)
-        pk_lbl.grid(row=2, column=0, sticky="w", **pad)
+        pk_lbl.grid(row=3, column=0, sticky="w", **pad)
         self._tip(pk_lbl, TIP_PANIC)
         pf = tk.Frame(p4, bg=self.panel)
-        pf.grid(row=2, column=1, columnspan=3, sticky="w", **pad)
+        pf.grid(row=3, column=1, columnspan=3, sticky="w", **pad)
         self.panic_var = tk.StringVar(value=self.engine.cfg.get("panic_name", "End"))
         pk_cb = ttk.Combobox(pf, textvariable=self.panic_var, values=list(cfg.HOTKEY_VK.keys()),
                              state="readonly", width=14, font=self.f10)
@@ -530,10 +552,10 @@ class App:
                  font=self.f9).pack(side="left", padx=(12, 0))
         ae_lbl = tk.Label(p4, text="跟随辅助", bg=self.panel, fg=self.fg,
                           font=self.f10)
-        ae_lbl.grid(row=3, column=0, sticky="w", **pad)
+        ae_lbl.grid(row=4, column=0, sticky="w", **pad)
         self._tip(ae_lbl, TIP_AEN)
         af = tk.Frame(p4, bg=self.panel)
-        af.grid(row=3, column=1, columnspan=3, sticky="w", **pad)
+        af.grid(row=4, column=1, columnspan=3, sticky="w", **pad)
         self.aen_var = tk.StringVar(value=self.engine.cfg.get("aim_enable_name", "F8"))
         ae_cb = ttk.Combobox(af, textvariable=self.aen_var,
                              values=list(cfg.HOTKEY_VK.keys()) + ["自定义"],
@@ -1227,6 +1249,23 @@ class App:
             return
         vk = self._int(self.vk_entry, 0x06) & 0xFF
         self.engine.update_cfg("vk", vk)
+    def _hotkey2_changed(self, event=None):
+        name = self.hotkey2_var.get()
+        self.engine.update_cfg("hotkey2_name", name)
+        if name == "自定义":
+            vk = self._int(self.vk2_entry, 0) & 0xFF
+        else:
+            vk = cfg.HOTKEY_VK.get(name, 0)
+            self.vk2_entry.delete(0, "end")
+            self.vk2_entry.insert(0, str(vk))
+        self.engine.update_cfg("vk2", vk)
+        self._log("[热键] 触发键2已设置为：{} (VK {})".format(name, vk)
+                  + ("" if vk else "（未启用）"))
+    def _vk2_typed(self, event=None):
+        if self.hotkey2_var.get() != "自定义":
+            return
+        vk = self._int(self.vk2_entry, 0) & 0xFF
+        self.engine.update_cfg("vk2", vk)
     def _panic_changed(self, event=None):
         name = self.panic_var.get()
         vk = cfg.HOTKEY_VK.get(name, 0x23)
@@ -1321,7 +1360,8 @@ class App:
         self._snap_toggle()
         conflict = self.engine.cfg.get("trigger_enabled") and vk == int(
             self.engine.cfg.get("trigger_vk", 0) or 0)
-        if vk == int(self.engine.cfg.get("vk", 0) or 0) or conflict:
+        if vk in (int(self.engine.cfg.get("vk", 0) or 0),
+                  int(self.engine.cfg.get("vk2", 0) or 0)) or conflict:
             self._log("[瞬狙] 警告：瞬狙热键与跟随键/已启用的触发键相同，瞬狙不会生效，请换键")
         self._log("[瞬狙] {} · 热键={}".format(
             "启用" if self.snap_var.get() else "停用", name))
@@ -1410,6 +1450,9 @@ class App:
             self.hotkey_var.set(str(c.get("hotkey_name", "鼠标侧键X2")))
             self.vk_entry.delete(0, "end")
             self.vk_entry.insert(0, str(int(c.get("vk", 6))))
+            self.hotkey2_var.set(str(c.get("hotkey2_name", "未设置")))
+            self.vk2_entry.delete(0, "end")
+            self.vk2_entry.insert(0, str(int(c.get("vk2", 0))))
             self.panic_var.set(str(c.get("panic_name", "End")))
             self.aen_var.set(str(c.get("aim_enable_name", "F8")))
             self.aevk_entry.delete(0, "end")

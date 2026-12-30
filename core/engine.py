@@ -14,7 +14,7 @@ from core.config import (MODEL_PATH, LOGITECH_DLL, DEFAULTS, load_settings,
 from core.capture import ScreenCapture, list_monitors
 from core import capture_guard
 from core.detector import Detector
-from core.tracker import TargetTracker
+from core.tracker import TargetTracker, merge_person_groups, head_class_ids
 from core.mouse_backend import (SendInputBackend, LogitechBackend,
                                 key_pressed, foreground_title)
 def _timer_resolution(boost):
@@ -94,6 +94,7 @@ class Engine:
         self.infer_ms = 0.0
         self.num_dets = 0
         self._tracker = TargetTracker()   # 目标连续性/速度预测（core/tracker.py，可独立单测）
+        self._head_ids = set()   # 模型"头部"类id集合（部位合并后瞄点优先锁头）
         self._last_ms = 0.0
         self.target_err = 0.0
         self.lock_flag = False
@@ -212,6 +213,7 @@ class Engine:
                                          pipeline=self.pipeline, progress=self._model_progress)
                 self.provider = self.detector.provider
                 self.model_info = {"names": self.detector.names, "family": self.detector.family}
+                self._head_ids = head_class_ids(self.detector.names)
                 self._revalidate_selected_classes(self.detector.names)
                 self._sync_capture_to_model()
                 self.state = "空闲"
@@ -327,6 +329,7 @@ class Engine:
                 self.detector = det
                 self.provider = det.provider
                 self.model_info = {"names": det.names, "family": det.family}
+                self._head_ids = head_class_ids(det.names)
                 self.cfg["model_path"] = path
                 self._revalidate_selected_classes(det.names)
                 self._sync_capture_to_model()
@@ -614,8 +617,14 @@ class Engine:
             self._force_stop()
             return
         sel = self.cfg.get("selected_classes")
+        _hid = getattr(self, "_head_ids", set()) or set()
         if sel is not None:
-            dets = [d for d in dets if d[5] in sel]
+            # 头框始终保留参与同人合并：瞄头=精准核心，不受勾选过滤——
+            # 勾选决定"哪些人可选为目标"，不决定瞄点用不用头（用户实战
+            # 反馈精准度低的根因：只勾body时头框在合并前被丢，瞄头退化为
+            # 瞄胸口）。head-only的组（此人无任何勾选类框）在合并后按
+            # "头类未勾选→丢弃"处理，维持"不勾头不锁只露头的人"语义
+            dets = [d for d in dets if d[5] in sel or d[5] in _hid]
         # —— AimYolo原生跟随算法（github.com/Aa-bN/AimYolo）+ 可调参数 ——
         #    每个新检测帧选目标（最近中心/最高置信度），跟随点=框内Y偏移位置。
         #    鼠标速度1.0=SendInput绝对坐标直达（AimYolo原生，无需光标位置）；
@@ -626,8 +635,13 @@ class Engine:
             rx, ry = self.region["left"], self.region["top"]
             w_, h_ = self.region["width"], self.region["height"]
             avk = int(self.cfg.get("vk", 0x06) or 0)
-            aiming = (bool(avk) and self.aim_enabled
-                      and key_pressed(avk)
+            # 触发热键2（腰射双键）：与热键1任一按下即触发跟随。
+            # 场景：腰射玩家按左键开枪也要跟随，机瞄玩家按右键——双键都设，
+            # 同一局内腰射/开镜两种打法都能触发
+            avk2 = int(self.cfg.get("vk2", 0) or 0)
+            aim_keys = [k for k in (avk, avk2) if k]
+            aiming = (bool(aim_keys) and self.aim_enabled
+                      and any(key_pressed(k) for k in aim_keys)
                       and self._window_ok()
                       and not self._calibrating)
             # —— 瞬狙辅助：独立开关+热键。语义=出现目标→一步吸附→
@@ -638,7 +652,7 @@ class Engine:
             tvk_conflict = (bool(self.cfg.get("trigger_enabled", False))
                             and svk == int(self.cfg.get("trigger_vk", 0) or 0))
             snapping = (bool(self.cfg.get("snap_enabled", False)) and bool(svk)
-                        and svk != avk and not tvk_conflict
+                        and svk not in aim_keys and not tvk_conflict
                         and key_pressed(svk)
                         and self._window_ok()
                         and not self._calibrating)
@@ -652,10 +666,63 @@ class Engine:
                     sconf = float(self.cfg.get("snap_conf", 0.0) or 0.0)
                     if sconf > 0:
                         dets = [d for d in dets if d[4] >= sconf]
+            best = None
+            grp = None
+            groups = []
             if dets:
+                # —— 同人部位合并：头/胸两框属于同一人，并组后按"人"跟踪，
+                #    消除两框互相抢锁导致的瞄点头/胸上下乱跳（用户反馈：
+                #    同时勾选头部+胸部后一会锁头一会锁胸）——
+                groups = merge_person_groups(dets, self._head_ids)
+                if sel is not None and not (_hid & set(sel)):
+                    # 头类未勾选：丢弃head-only组（无body框的人=只露头不锁）
+                    groups = [g for g in groups
+                              if any(p[5] in sel for p in g["parts"])]
+            if groups:
+                gboxes = [g["box"] for g in groups]
                 strat = self.cfg.get("snap_strategy" if snapping else "strategy", "最近中心")
-                if strat == "最高置信度":
-                    best = max(dets, key=lambda d: d[4])
+                # 连续性判定（两种策略共用）：锁定目标的并集框仍在（IoU≥门槛）
+                # →续锁；有锁但续锁失败=锁定目标本帧闪断→进入容忍期(hold)。
+                # 注意不能用 _miss>0 判定容忍期：上一帧成功选择已把 _miss 清零，
+                # 闪断第一帧 hold 必须为真——否则闪断第一帧就会把80px内的旁人
+                # 抓走（"第一个人没打死就拉枪到第二个人、来回跳"的第一跳）
+                had_lock = self._tracker.lock_box is not None
+                cont = None
+                if had_lock:
+                    bi, bj = 0.0, -1
+                    for j, b in enumerate(gboxes):
+                        iou = self._tracker.box_iou(b, self._tracker.lock_box)
+                        if iou > bi:
+                            bi, bj = iou, j
+                    if bj >= 0 and bi >= self._tracker.iou_gate:
+                        cont = bj
+                hold = had_lock and cont is None
+                if cont is not None:
+                    # 锁定目标还在：两种策略共同语义——继续跟，不被更高置信
+                    # 度/更近准星的其他人抢走
+                    best = gboxes[cont]
+                elif hold:
+                    # 容忍期：只允许原目标回收（select内IoU或动态近距回捡，
+                    # 原目标快速移动闪断一帧仍可接上），绝不抓旁人、
+                    # 绝不重选——宁停一拍不切目标。
+                    # 回收圈=上一帧实际移动量×K+24px抖动余量：吸附强时
+                    # （aim_speed×K大）单帧收敛位移可达60px+，固定40px圈
+                    # 会把正在正常收敛的原目标拒收→连续miss→reset重锁→
+                    # 实战闪断丢锁。旁人框位移不受我们鼠标影响，圈外必挡
+                    _mv = getattr(self, "_mv_1ago", None)
+                    if _mv is not None:
+                        _k2 = max(float(self.cfg.get("sens_k", 1.0) or 1.0),
+                                  float(getattr(self, "_k_est", 0.0) or 0.0))
+                        _span = ((_mv[0] ** 2 + _mv[1] ** 2) ** 0.5) * _k2
+                    else:
+                        _span = 0.0
+                    best = self._tracker.select(
+                        gboxes, w_, h_, sticky=False, hold=True,
+                        recover_gate=max(40.0, _span + 24.0))
+                elif strat == "最高置信度":
+                    gi = max(range(len(groups)),
+                             key=lambda i: max(p[4] for p in groups[i]["parts"]))
+                    best = gboxes[gi]
                 else:
                     # 目标连续性/选择逻辑在 core/tracker.py（IoU匹配→中心距
                     # 迟滞→最近准星三级回退，独立模块可单测）。
@@ -669,7 +736,10 @@ class Engine:
                         _sdy = _tp[1] - h_ / 2.0
                         sticky = (_sdx * _sdx + _sdy * _sdy) \
                             < float(self.cfg.get("snap_lock_radius" if snapping else "lock_radius", 15.0)) ** 2
-                    best = self._tracker.select(dets, w_, h_, sticky=sticky)
+                    best = self._tracker.select(gboxes, w_, h_, sticky=sticky, hold=False)
+                if best is not None:
+                    grp = groups[next(i for i, b in enumerate(gboxes) if b is best)]
+            if best is not None:
                 self._miss = 0   # 重新检出：漏检容忍计数归零
                 # 跟踪状态（速度EMA/锁定框/预测偏移）在 core/tracker.py 维护
                 self._tracker.update(best, now)
@@ -680,8 +750,43 @@ class Engine:
                     extra_ms=float(self.cfg.get("predict_extra_ms", 16.0) or 0.0))
                 # 跟随点Y偏移：-0.5=框顶 0=中心 +0.5=框底
                 off = max(-0.5, min(0.5, float(self.cfg.get("aim_offset_y", 0.0) or 0.0)))
-                bx = (best[0] + best[2]) / 2.0 + dxp
-                by = best[1] + (best[3] - best[1]) * (0.5 + off) + dyp
+                # —— 部位瞄点（确定性优先级）：组内有头框必瞄头，绝不头/胸
+                #    来回切；头框闪断→150ms宽限内冻结瞄点（宁停一拍不跳），
+                #    超时回落身体部位（目标缩进掩体后继续跟胸，不死盯空位）
+                aim_box = grp["head"] or grp["body"] or grp["box"]
+                freeze = False
+                if grp["head"] is not None:
+                    self._tracker.aiming_head = True
+                    self._tracker.aim_head_ts = now
+                elif getattr(self._tracker, "aiming_head", False):
+                    if now - self._tracker.aim_head_ts <= 0.15:
+                        freeze = True
+                    else:
+                        self._tracker.aiming_head = False
+                if freeze and self._tracker.aim_pt is not None:
+                    bx, by = self._tracker.aim_pt   # 头闪断宽限期：沿用上次瞄点不动
+                else:
+                    bx = (aim_box[0] + aim_box[2]) / 2.0 + dxp
+                    by = aim_box[1] + (aim_box[3] - aim_box[1]) * (0.5 + off) + dyp
+                    # 瞄点门控EMA平滑（用户实战反馈"不稳"的解）：YOLO框
+                    # 逐帧±2~5px抖动经K换算传给鼠标=小幅拉扯。
+                    # 门控：瞄点帧间变化>6px=收敛/追踪/切换（系统运动）→
+                    # 不平滑——闭环收敛期任何滤波都会引入相位滞后→鼠标按
+                    # 过时瞄点继续推→过冲震荡（仿真实测：静止EMA让收敛期
+                    # 瞄点滞后10px+，把已到位的目标推过头再拉回）；≤6px=
+                    # 静止段的框抖→EMA压抖（输出std×0.65，deadzone自然
+                    # 吸收），α=新值权重
+                    sa = float(self.cfg.get("aim_smooth", 0.6) or 0.0)
+                    if 0.001 < sa < 1.0:
+                        pxa = getattr(self, "_aim_sx", None)
+                        pya = getattr(self, "_aim_sy", None)
+                        if pxa is None or ((bx - pxa) ** 2 + (by - pya) ** 2) > 36.0:
+                            self._aim_sx, self._aim_sy = bx, by
+                        else:
+                            self._aim_sx = pxa + (bx - pxa) * sa
+                            self._aim_sy = pya + (by - pya) * sa
+                        bx, by = self._aim_sx, self._aim_sy
+                    self._tracker.aim_pt = (bx, by)
                 ex, ey = bx - w_ / 2.0, by - h_ / 2.0
                 dist = (ex * ex + ey * ey) ** 0.5
                 self.target_err = dist
@@ -712,10 +817,15 @@ class Engine:
                     if self._hold_pending >= 3:
                         self._lock_hold = False   # 3帧未回摆：非抖动，解除拉回
                         self._hold_pending = 0
-                if snapping:
-                    # 瞬狙瞄点独立：默认框顶（爆头线），不随跟随「跟随点Y偏移」
+                if snapping and not freeze:
+                    # 瞬狙瞄点独立：默认瞄点框顶（爆头线），不随跟随「跟随点Y偏移」；
+                    # 勾了头类时瞄头框顶部（部位合并后的确定性瞄点）
                     off_s = max(-0.5, min(0.5, float(self.cfg.get("snap_offset_y", -0.5))))
-                    ey = (best[1] + (best[3] - best[1]) * (0.5 + off_s)) - h_ / 2.0 + dyp
+                    if aim_box is grp["head"]:
+                        # 头框的"框顶"=发顶：框顶语义(爆头线)只为body框设计，
+                        # 头框瞄中心才是爆头点（框顶会打在头顶偏上）
+                        off_s = 0.0
+                    ey = (aim_box[1] + (aim_box[3] - aim_box[1]) * (0.5 + off_s)) - h_ / 2.0 + dyp
                     dist = (ex * ex + ey * ey) ** 0.5
                     # 瞬狙：先判定吸上（本帧误差=上一帧移动的闭环结果）开枪。
                     # 吸附用自适应增益：起步保守试探，正常收敛逐帧加速到
@@ -775,7 +885,8 @@ class Engine:
                             except Exception as e:
                                 self.log(f"[瞬狙] 点击失败：{e}")
                             self._snap_last = now
-                elif aiming and dist >= dz and not getattr(self, "_lock_hold", False):
+                elif aiming and not freeze and dist >= dz \
+                        and not getattr(self, "_lock_hold", False):
                     # 鼠标速度：1.0=每帧直满；<1.0=每帧朝目标走剩余误差的百分比
                     spd = min(1.0, max(0.05, float(self.cfg.get("aim_speed", 1.0))))
                     # 视角增益K：鼠标移动1px时目标在屏幕上反向移动的像素数
@@ -799,7 +910,13 @@ class Engine:
                         sx_ = m1[0] + m2[0]
                         sy_ = m1[1] + m2[1]
                         denom = sx_ * sx_ + sy_ * sy_
-                        if denom > 9.0:   # 两次合成移动<3px无信息量，跳过防噪声放大
+                        # 位移信号量级门槛：闭环下画面位移≈K×移动量；目标
+                        # 静止时位移只剩框抖噪声(±2~5px)——k_sample=纯噪声
+                        # →k_est慢漂→步长失真→吸附变肉（实战"吸附弱"源头
+                        # 之一）。位移<0.3×期望量级=无闭环信号，拒采
+                        _disp = ((bx - a2[0]) ** 2 + (by - a2[1]) ** 2) ** 0.5
+                        _expect = k_user * (denom ** 0.5)
+                        if denom > 9.0 and _disp > 0.3 * _expect:
                             k_sample = -((bx - a2[0]) * sx_ + (by - a2[1]) * sy_) / denom
                             # 域限制剔除目标跳变帧（110px甩动会给荒谬样本）
                             if 0.05 < k_sample < 8.0:
@@ -886,6 +1003,7 @@ class Engine:
                                   else "搜索目标" if aiming else "运行中")
                 else:
                     self._tracker.reset()  # 目标消失：锁定框/速度/时间戳全部失效
+                    self._miss = 0   # 重置后下帧允许全新选择（hold只在有锁定状态时生效）
                     self._lock_hold = False  # 滞回保持态一并解除（新目标重新吸附）
                     self._aim_2ago = None  # K标定样本链失效（跨目标样本会污染估计）
                     self._mv_1ago = None
